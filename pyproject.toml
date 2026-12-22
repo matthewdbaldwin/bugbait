@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bugbait"
-version = "0.1.0"
+version = "0.1.1"
 description = "Mutation testing with mutants you name or generate: does a test notice this change?"
 readme = "README.md"
 license = "MIT"
@@ -14,6 +14,9 @@ dependencies = []
 classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Testing",
 ]
 
