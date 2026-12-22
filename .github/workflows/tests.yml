@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install pytest, and setuptools to build the wheel
+        run: python3 -m pip install pytest 'setuptools>=77'
+      - name: Full suite
+        env:
+          REQUIRE_PYTEST: '1'
+          REQUIRE_WHEEL_BUILD: '1'
+        run: cd tests && python3 -B -m unittest discover -p 'test_*.py'

@@ -1,0 +1,22 @@
+#!/usr/bin/python3 -I
+"""Forced command for a mutation box's worker key (authorized_keys: restrict,command="/opt/mutbox/mutbox-ssh" KEY).
+
+Runs `python3 -I mutbox worker [--shards N] [--timeout S]` from this script's own directory, and nothing else: SSH_ORIGINAL_COMMAND
+must be exactly that, in that order, N at most two digits and S a whole number of at most five. Anything else is
+exit 126 and runs nothing. Installed by mutbox/install-worker.sh."""
+import os
+import re
+import sys
+
+m = re.fullmatch(r"worker(?: --shards (\d{1,2}))?(?: --timeout (\d{1,5}))?", os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+if not m:
+    sys.stderr.write("mutbox-ssh: only `worker [--shards N] [--timeout S]` is allowed\n")
+    sys.exit(126)
+# -I here and for mutbox: the worker user's home is the suites' to write, so its user site-packages (a .pth) and any
+# PYTHON* variable must not reach the box's own Python
+args = [sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutbox"), "worker"]
+if m.group(1):
+    args += ["--shards", m.group(1)]
+if m.group(2):
+    args += ["--timeout", m.group(2)]
+os.execv(args[0], args)

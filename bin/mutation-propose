@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""mutation-propose: a model drafts a mutation list for a diff, and only checked entries are written.
+
+  mutation-propose --repo DIR (--diff FILE | --base REF) --out BATCH.json [--cmd CMD] [--max N]
+                   [--url URL --model NAME | --ask-cmd COMMAND] [--timeout SECONDS]
+
+Asks a model for a JSON list of {"file", "old", "new", "label"?} in the batch format of `mutate`, then runs
+`mutate --check` on it from DIR. An entry whose OLD text is not in its FILE exactly once (or whose shape is wrong, or
+whose file is outside DIR) is rejected and reported, never passed on. The surviving list is written to a temp file,
+checked AGAIN, and only then moved to --out: the model's list reaches `mutate` only as a file `mutate --check` has
+passed. With --cmd the check also judges the batch with --limits (<= 18 entries, one per line, no full-suite command).
+
+The diff, up to 60000 characters of it, is sent to the model you name. Nothing else leaves this machine.
+
+Which model (first match wins):
+  1. --ask-cmd COMMAND        a command that reads the prompt on stdin and prints the reply on stdout
+  2. --url URL / --model NAME a server that speaks the OpenAI chat-completions format
+  3. $BUGBAIT_ASK_CMD         the same command, from the environment
+  4. $BUGBAIT_MODEL_URL, $BUGBAIT_MODEL   the same server, from the environment
+The server route posts to URL/chat/completions. URL defaults to http://localhost:11434/v1. There is no default model:
+name one. $BUGBAIT_API_KEY, if set, goes out as a bearer token; there is no flag for it, and it is refused over plain
+http to any host that is not a loopback address (localhost, 127.0.0.0/8, ::1). No proxy variable is used, so the key
+never goes to one. A redirect is not followed. A command and `mutate` run without the key in their environment. --timeout is the whole wait for a command and, for a server, the wait for each read. The command route splits COMMAND the
+way a shell would (no pipes or redirects) and gives it no stdin but the prompt.
+
+stdout: one JSON line {"asked", "valid", "rejected": [{"index", "reason"}], "out"}.
+
+Outcome log (off unless --log PATH or $BUGBAIT_PROPOSER_LOG names a file): each run appends one counts-only row per
+mutant the model proposed: who proposed it (model:NAME, or cmd:PROGRAM with no arguments), the prompt version, and its
+outcome (ok, bad, or equivalent: a change `mutate --check` says leaves the program the same). No source, file name,
+diff or key is stored; the file is created 0600. Entries written to --out then carry an "id" ("pp-" and 12 hex) that
+`mutate --batch` prints, so
+  mutation-propose --record MUTATE_OUTPUT.txt --log PATH   adds a caught or survived row for each id it finds in saved
+                                                           `mutate --batch` output (prints {"recorded", "unmatched"})
+  mutation-propose --report [--json] --log PATH            counts per proposer and prompt version
+With a log, a model that already has 10 or more logged mutants on this prompt version gets a short paragraph (at most
+600 characters) before the diff naming its two worst classes among bad, equivalent and survived (each at 10% or more).
+A missing, unreadable or corrupt log never stops a run: bad rows are skipped, and a log that cannot be written is a
+warning.
+Exit 0 a batch was written; 1 no entry survived the check (nothing written, an older --out untouched);
+2 usage, a model that could not be reached or answered, or a reply with no list in it.
+"""
+import argparse
+import fcntl
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MAX_DIFF = 60000
+MAX_REPLY = 2000000      # characters of a reply that are read
+MAX_TRIES = 500          # places in a reply where a list is tried
+DEFAULT_URL = "http://localhost:11434/v1"
+DEFAULT_TIMEOUT = 900
+LINE = re.compile(r"^(\d+)/(\d+) (OK|BAD)\b\s*(.*)$")
+
+PROMPT = """You draft mutations for a mutation test of the diff below. A mutation is one small text change to the
+CURRENT file (a flipped comparison, a dropped guard, a swapped constant, a removed call) that a good test of the
+diff's behaviour must notice.
+
+Answer with ONLY a JSON list, no prose. Each item: {"file": "path relative to the repo root", "old": "exact text
+copied from the file", "new": "replacement text", "label": "short name"}.
+Rules: "old" must be copied character for character from a line the diff ADDED, and must occur exactly once in
+that file, so include enough of the line to be unique. "new" must differ from "old". At most %d items. Only code
+that runs, never comments, strings or docs.
+
+DIFF:
+"""
+
+LOG_ENV = "BUGBAIT_PROPOSER_LOG"
+LOG_READ_MAX = 4000000       # bytes of a log that are read (its tail)
+FEEDBACK_MIN = 10            # logged mutants a proposer needs on this prompt before it gets feedback
+FEEDBACK_SHARE = 0.10        # a class must be at least this share of them to be named
+FEEDBACK_CLASSES = 2         # at most this many classes are named
+FEEDBACK_MAX = 600           # characters, a hard cut
+ORDER = ("equivalent", "bad", "survived")       # the tie-break among classes
+HINTS = {
+    "bad": "bad: mutate --check refused it; copy OLD exactly, once, from an added line, and make NEW parse.",
+    "equivalent": "equivalent: NEW leaves the program the same (comments, spacing, brackets); change behaviour.",
+    "survived": "survived: no test noticed it; pick behaviour a test would check.",
+}
+PROPOSED_OUTCOMES = ("ok", "bad", "equivalent")
+RESULT_OUTCOMES = ("caught", "survived")
+COUNTERS = ("proposed", "ok", "bad", "equivalent", "caught", "survived")
+
+
+def prompt_version(template):
+    return "p" + hashlib.sha256(template.encode()).hexdigest()[:8]
+
+
+PROMPT_VERSION = prompt_version(PROMPT)     # the template, before any feedback is added
+
+
+def die(msg, code=2):
+    print("mutation-propose: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print("mutation-propose: " + msg, file=sys.stderr)
+
+
+def proposer_name(cmd, model):
+    """Who drafts: the command's program (no arguments, they may hold secrets), else the model name, else unknown."""
+    if cmd:
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = []
+        if argv:
+            return "cmd:" + os.path.basename(argv[0])[:80]
+    if model:
+        return "model:" + re.sub(r"[\x00-\x1f\x7f]", "", model)[:80]
+    return "unknown"
+
+
+def chosen_model(args):
+    """(command, model, url): the route ask_model takes."""
+    env = os.environ
+    cmd, model = args.ask_cmd, args.model or env.get("BUGBAIT_MODEL")
+    url = args.url or env.get("BUGBAIT_MODEL_URL") or DEFAULT_URL
+    if not cmd and not (args.model or args.url):
+        cmd = (env.get("BUGBAIT_ASK_CMD") or "").strip()
+    return cmd, model, url
+
+
+def _row(line):
+    """One log line as a checked dict, else None."""
+    try:
+        r = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(r, dict) or r.get("v") != 1:
+        return None
+    mid = r.get("mid")
+    if not isinstance(mid, str) or not 0 < len(mid) <= 64:
+        return None
+    if r.get("t") == "proposed":
+        ok = all(isinstance(r.get(k), str) and 0 < len(r[k]) <= 200 for k in ("proposer", "prompt"))
+        return r if ok and r.get("outcome") in PROPOSED_OUTCOMES else None
+    if r.get("t") == "result":
+        return r if r.get("outcome") in RESULT_OUTCOMES else None
+    return None
+
+
+def load_counts(path, max_bytes=LOG_READ_MAX):
+    """{"groups": {(proposer, prompt): {counter: n}}, "mids": {mid: group}, "skipped": n} from the tail of the log.
+    A missing or unreadable log is no rows; a row that does not check is skipped and counted, never raised."""
+    out = {"groups": {}, "mids": {}, "skipped": 0}
+    if not path:
+        return out
+    try:
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return out
+    lines = data.decode("utf-8", errors="replace").split("\n")
+    if start > 0:
+        lines = lines[1:]            # the first line is cut in the middle
+    results = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        r = _row(line)
+        if r is None:
+            out["skipped"] += 1
+        elif r["t"] == "proposed":
+            key = (r["proposer"], r["prompt"])
+            g = out["groups"].setdefault(key, dict.fromkeys(COUNTERS, 0))
+            g["proposed"] += 1
+            g[r["outcome"]] += 1
+            out["mids"][r["mid"]] = key
+        else:
+            results[r["mid"]] = r["outcome"]          # the last row for a mutant wins
+    for mid, outcome in results.items():
+        if mid in out["mids"]:
+            out["groups"][out["mids"][mid]][outcome] += 1
+    return out
+
+
+def feedback_text(counts, proposer, prompt):
+    """The paragraph for the prompt: this proposer's worst classes on this prompt version, or "" when it has too little
+    history or no class is common enough to name. Never longer than FEEDBACK_MAX."""
+    g = counts["groups"].get((proposer, prompt))
+    if not g or g["proposed"] < FEEDBACK_MIN:
+        return ""
+    n = g["proposed"]
+    worst = sorted((c for c in ORDER if g[c] / n >= FEEDBACK_SHARE), key=lambda c: (-g[c], ORDER.index(c)))
+    worst = worst[:FEEDBACK_CLASSES]
+    if not worst:
+        return ""
+    text = "Past drafts from this model on this prompt: %d mutants; %s. Avoid repeating these. %s" % (
+        n, ", ".join("%d %s (%d%%)" % (g[c], c, round(100 * g[c] / n)) for c in worst), " ".join(HINTS[c] for c in worst))
+    return text[:FEEDBACK_MAX]
+
+
+def check_class(verdict, reason):
+    """A proposed mutant's class: ok, equivalent (--check says it leaves the program the same) or bad."""
+    if verdict == "OK":
+        return "ok"
+    return "equivalent" if re.search(r"leaves the .* the same", reason or "") else "bad"
+
+
+def append_rows(path, rows):
+    """Append rows to the log in one write, under a lock. A warning, never an error, when it cannot."""
+    data = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        warn("cannot write the outcome log %s: %s" % (path, e.strerror or type(e).__name__))
+        return False
+    return True
+
+
+RESULT_LINE = re.compile(r"^\d+/\d+ (CAUGHT|SURVIVED)\b\s+\[(pp-[0-9a-f]{12})[ \]]")
+
+
+def record_results(log, source):
+    try:
+        with open(source, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as e:
+        die("cannot read --record file: %s" % (e.strerror or e))
+    mids = load_counts(log)["mids"]
+    rows, unmatched = [], 0
+    for line in text.splitlines():
+        m = RESULT_LINE.match(line)
+        if not m:
+            continue
+        mid = m.group(2)[3:]
+        if mid in mids:
+            rows.append({"v": 1, "t": "result", "ts": int(time.time()), "mid": mid, "outcome": m.group(1).lower()})
+        else:
+            unmatched += 1
+    if rows and not append_rows(log, rows):
+        sys.exit(2)
+    print(json.dumps({"recorded": len(rows), "unmatched": unmatched}))
+
+
+def report(log, as_json):
+    c = load_counts(log)
+    groups = [dict(proposer=k[0], prompt=k[1], **v) for k, v in sorted(c["groups"].items())]
+    if as_json:
+        print(json.dumps({"groups": groups, "skipped": c["skipped"]}))
+        return
+    if not groups:
+        print("no rows" + (" (%d skipped)" % c["skipped"] if c["skipped"] else ""))
+        return
+    print("%-28s %-10s %8s %5s %5s %11s %7s %8s" % ("proposer", "prompt", "proposed", "ok", "bad", "equivalent", "caught", "survived"))
+    for g in groups:
+        print("%-28s %-10s %8d %5d %5d %11d %7d %8d" % (g["proposer"], g["prompt"], g["proposed"], g["ok"], g["bad"],
+                                                         g["equivalent"], g["caught"], g["survived"]))
+    if c["skipped"]:
+        print("%d unreadable rows skipped" % c["skipped"])
+
+
+def get_diff(args):
+    if args.diff:
+        try:
+            with open(args.diff, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError as e:
+            die("cannot read --diff: %s" % e)
+    p = subprocess.run(["git", "-C", args.repo, "diff", args.base + "...HEAD"], capture_output=True, text=True,
+                       errors="replace", stdin=subprocess.DEVNULL, env=child_env())
+    if p.returncode:
+        die("git diff %s...HEAD failed: %s" % (args.base, p.stderr.strip()[:200]))
+    return p.stdout
+
+
+def child_env():
+    """The environment a child process (the ask command, mutate) gets: ours, without the API key."""
+    return {k: v for k, v in os.environ.items() if k != "BUGBAIT_API_KEY"}
+
+
+def is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the bearer token to whatever host the server names."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def ask_command(prompt, command, timeout):
+    try:
+        argv = shlex.split(command)
+    except ValueError as e:
+        die("the ask command cannot be read: %s" % e)
+    if not argv:
+        die("the ask command is empty")
+    try:
+        p = subprocess.run(argv, input=prompt, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           env=child_env())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        die("%s could not run: %s" % (argv[0], e))
+    if p.returncode:
+        die("%s exit %d: %s" % (argv[0], p.returncode, p.stderr.strip()[:200]))
+    return p.stdout
+
+
+def ask_server(prompt, url, model, key, timeout):
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        die("the model URL cannot be read: %s" % url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        die("the model URL must start with http:// or https://: %s" % url)
+    if key and re.search(r"[\x00-\x1f\x7f]", key):
+        die("BUGBAIT_API_KEY holds a control character (a trailing newline from a file?)")
+    if key and parts.scheme != "https" and not is_loopback(parts.hostname):
+        die("BUGBAIT_API_KEY is set, and %s is plain http to another host: use an https URL" % parts.hostname)
+    endpoint = url.rstrip("/") + "/chat/completions"
+    body = json.dumps({"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}]}).encode()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+    try:
+        # No ProxyHandler: a proxy variable would carry the key to the proxy, in plain text for an http URL.
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect).open(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        die("%s answered %d %s" % (endpoint, e.code, e.reason))
+    except (OSError, http.client.HTTPException) as e:     # URLError, timeouts and resets are OSErrors
+        die("cannot reach %s: %s" % (endpoint, getattr(e, "reason", None) or type(e).__name__))
+    except ValueError:                      # its text can hold the header, key included
+        die("the request to %s could not be made" % endpoint)
+    try:
+        text = json.loads(raw)["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        die("%s did not answer in the chat-completions format" % endpoint)
+    if not isinstance(text, str):
+        die("%s answered with no text" % endpoint)
+    return text
+
+
+def ask_model(prompt, args):
+    env = os.environ
+    cmd, model, url = chosen_model(args)
+    if cmd:
+        return ask_command(prompt, cmd, args.timeout)
+    if not model:
+        die("no model is set: pass --model NAME (and --url URL), or set BUGBAIT_MODEL (and BUGBAIT_MODEL_URL), "
+            "or give a command with --ask-cmd or BUGBAIT_ASK_CMD")
+    return ask_server(prompt, url, model, env.get("BUGBAIT_API_KEY") or None, args.timeout)
+
+
+def parse_reply(text):
+    """The first JSON list (or {"mutations": [...]}) in the reply, else None."""
+    dec = json.JSONDecoder()
+    text = text[:MAX_REPLY]
+    for tries, m in enumerate(re.finditer(r"[\[{]", text)):
+        if tries >= MAX_TRIES:      # a reply made of brackets would otherwise take minutes to refuse
+            break
+        try:
+            val, _ = dec.raw_decode(text, m.start())
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(val, dict) and isinstance(val.get("mutations"), list):
+            val = val["mutations"]
+        if isinstance(val, list) and any(isinstance(x, dict) for x in val):
+            return val
+    return None
+
+
+def shape_problem(entry, repo_real):
+    if not isinstance(entry, dict):
+        return "not an object"
+    f, old, new = entry.get("file"), entry.get("old"), entry.get("new")
+    if not (isinstance(f, str) and isinstance(old, str) and isinstance(new, str)) or not f or not old:
+        return "needs string file, non-empty old and new"
+    if old == new:
+        return "old and new are the same"
+    if os.path.isabs(f):
+        return "file is an absolute path"
+    try:
+        real = os.path.realpath(os.path.join(repo_real, f))
+        inside = real == repo_real or real.startswith(repo_real + os.sep)
+        isfile = os.path.isfile(real)
+    except (OSError, ValueError):
+        return "bad file name"
+    if not inside:
+        return "file is outside the repo"
+    if not isfile:
+        return "file does not exist"
+    return None
+
+
+def clean(entry):
+    out = {k: entry[k] for k in ("file", "old", "new") if k in entry}
+    if isinstance(entry.get("label"), str):
+        out["label"] = " ".join(entry["label"].split())[:60]
+    return out
+
+
+def run_check(mutate, path, repo, cmd):
+    argv = [mutate, "--check", path]
+    if cmd:
+        argv += ["--limits", "--", cmd]
+    try:
+        p = subprocess.run(argv, cwd=repo, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                           env=child_env())
+    except OSError as e:
+        die("mutate could not run: %s" % e)
+    verdicts = {}
+    for line in p.stdout.splitlines():
+        m = LINE.match(line)
+        if m:
+            verdicts[int(m.group(1))] = (m.group(3), m.group(4))
+    return p.returncode, verdicts, p.stdout, p.stderr
+
+
+def dump(path, entries):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(entries, fh, indent=1)
+        fh.write("\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--diff")
+    ap.add_argument("--base")
+    ap.add_argument("--out")
+    ap.add_argument("--log", help="outcome log (JSON lines, counts only), default $" + LOG_ENV + "; none = nothing is logged")
+    ap.add_argument("--report", action="store_true", help="print counts per proposer and prompt version from the log and exit")
+    ap.add_argument("--json", action="store_true", help="with --report: one JSON line")
+    ap.add_argument("--record", metavar="FILE", help="add caught/survived rows from saved `mutate --batch` output and exit")
+    ap.add_argument("--cmd")
+    ap.add_argument("--max", type=int, default=12)
+    ap.add_argument("--url", help="OpenAI-style server, default $BUGBAIT_MODEL_URL or " + DEFAULT_URL)
+    ap.add_argument("--model", help="model name for --url, default $BUGBAIT_MODEL")
+    ap.add_argument("--ask-cmd", help="command that reads the prompt on stdin and prints the reply, default $BUGBAIT_ASK_CMD")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds to wait for the model (default %(default)s)")
+    args = ap.parse_args()
+    log = args.log or os.environ.get(LOG_ENV) or None
+    if args.report or args.record:
+        if not log:
+            die("--report and --record need --log PATH (or $%s)" % LOG_ENV)
+        if args.record:
+            record_results(log, args.record)
+        if args.report:
+            report(log, args.json)
+        return
+    if not args.out:
+        die("--out is required")
+    if not args.diff and not args.base:
+        die("give --diff FILE or --base REF")
+    if args.max < 1:
+        die("--max must be at least 1")
+    if args.timeout < 1:
+        die("--timeout must be at least 1")
+    repo = os.path.realpath(args.repo)
+    mutate = os.environ.get("MUTATION_PROPOSE_MUTATE") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutate")
+    outdir = os.path.dirname(os.path.abspath(args.out))
+    if not os.path.isdir(outdir) or os.path.isdir(args.out):
+        die("--out is a directory, or its directory does not exist")
+    if not os.access(outdir, os.W_OK | os.X_OK):
+        die("cannot write in %s" % outdir)
+    if not (os.path.isfile(mutate) and os.access(mutate, os.X_OK)):
+        die("mutate is not runnable: %s" % mutate)
+    diff = get_diff(args)
+    if not diff.strip():
+        die("the diff is empty")
+    with tempfile.TemporaryDirectory(prefix="mutation-propose-") as tmp:
+        prompt = PROMPT % args.max
+        cmd_, model_, _ = chosen_model(args)
+        proposer = proposer_name(cmd_, model_)
+        if log:
+            fb = feedback_text(load_counts(log), proposer, PROMPT_VERSION)
+            if fb:
+                prompt = prompt[:-len("DIFF:\n")] + fb + "\n\nDIFF:\n"
+        reply = ask_model(prompt + diff[:MAX_DIFF], args)
+        asked = parse_reply(reply)
+        if asked is None:
+            die("the model's reply holds no JSON list")
+        asked = asked[:args.max]
+        rejected, keep = [], []  # keep: (original 1-based index, entry)
+        nonce = os.urandom(16)       # not stored: a logged id cannot be guessed back into source
+        mids, classes = {}, {}       # by original index
+        for i, e in enumerate(asked, 1):
+            mids[i] = hashlib.sha256(nonce + json.dumps(e, sort_keys=True, default=str).encode()).hexdigest()[:12]
+            why = shape_problem(e, repo)
+            if why:
+                rejected.append({"index": i, "reason": why})
+                classes[i] = "bad"
+            else:
+                c = clean(e)
+                if log:
+                    c["id"] = "pp-" + mids[i]
+                keep.append((i, c))
+        if keep:
+            cand = os.path.join(tmp, "candidate.json")
+            dump(cand, [e for _, e in keep])
+            rc, verdicts, so, se = run_check(mutate, cand, repo, args.cmd)
+            ok = []
+            for j, (i, e) in enumerate(keep, 1):
+                v = verdicts.get(j)
+                classes[i] = check_class(v[0] if v else None, v[1] if v else "")
+                if v and v[0] == "OK":
+                    ok.append(e)
+                else:
+                    rejected.append({"index": i, "reason": (v[1] if v else (so + se).strip()[:200]) or "mutate --check said BAD"})
+            keep = ok
+        else:
+            keep = []
+        rejected.sort(key=lambda r: r["index"])
+        written = False
+        if keep:
+            # Write beside --out, check that very file, and only then move it into place.
+            try:
+                fd, staged = tempfile.mkstemp(prefix=".mutation-propose-", suffix=".json", dir=outdir)
+                os.close(fd)
+            except OSError as e:
+                die("cannot write in %s: %s" % (outdir, e))
+            try:
+                dump(staged, keep)
+                rc, verdicts, so, se = run_check(mutate, staged, repo, args.cmd)
+                if rc == 0 and len(verdicts) == len(keep) and all(v[0] == "OK" for v in verdicts.values()):
+                    try:
+                        mask = os.umask(0)  # mkstemp makes a 0600 file; --out gets the mode any other file would,
+                        os.umask(mask)      # set only now so the file stays private while it is checked
+                        os.chmod(staged, 0o666 & ~mask)
+                        os.replace(staged, args.out)
+                    except OSError as e:
+                        die("cannot write %s: %s" % (args.out, e))
+                    written = True
+                else:
+                    rejected.append({"index": 0, "reason": "the final check failed: " + (so + se).strip()[:200]})
+            finally:
+                if os.path.exists(staged):
+                    os.unlink(staged)
+        if log:
+            now = int(time.time())
+            append_rows(log, [{"v": 1, "t": "proposed", "ts": now, "proposer": proposer, "prompt": PROMPT_VERSION,
+                               "mid": mids[i], "outcome": classes[i]} for i in sorted(mids) if i in classes])
+        for r in rejected:
+            print("mutation-propose: REJECTED entry %d: %s" % (r["index"], r["reason"]), file=sys.stderr)
+        print(json.dumps({"asked": len(asked), "valid": len(keep) if written else 0, "rejected": rejected,
+                          "out": args.out if written else None}))
+        if not written:
+            print("mutation-propose: no entry passed mutate --check; nothing written", file=sys.stderr)
+        sys.exit(0 if written else 1)
+
+
+if __name__ == "__main__":
+    main()

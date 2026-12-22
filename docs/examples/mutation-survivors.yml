@@ -1,0 +1,46 @@
+# Copy this file to .github/workflows/mutation-survivors.yml in your repository.
+#
+# On every pull request it runs your mutants (a batch file you keep in the repo) and shows the ones your tests did
+# not notice as code scanning alerts on the pull request. See docs/ci-survivors.md.
+name: mutation survivors
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write   # upload-sarif; on a private repository this needs GitHub Code Security
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0     # --isolate snapshots the tree, so it needs a git checkout
+      - name: Fetch bugbait
+        uses: actions/checkout@v7
+        with:
+          repository: matthewdbaldwin/bugbait
+          path: .bugbait
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Try the mutants
+        # Exit 1 means at least one survived: the step fails, the report is still written.
+        # Replace the batch file and the test command with yours.
+        run: python3 .bugbait/bin/mutate --isolate --batch mutants.json --report mutation.sarif -- python3 -m unittest -q
+      - name: Show survivors on the pull request
+        if: always() && hashFiles('mutation.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: mutation.sarif
+          category: bugbait
+      - name: Keep the report
+        # For a repository without code scanning: download the file from the run.
+        if: always() && hashFiles('mutation.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-report
+          path: mutation.sarif

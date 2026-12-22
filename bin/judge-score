@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""judge-score FILE.jsonl   How often is the model rung of `mutate --check --judge` right?
+
+FILE.jsonl holds one JSON object per line: {"file", "old", "new", "label", "context"?}, label one of
+  equivalent  no test could tell the change from the original
+  killed      a test caught the change
+  accepted    the change is observable, but no test checks it (a gap, not an equivalent mutant)
+CONTEXT is the few lines around the change that the model is shown; without it the model gets none.
+
+Every row is put to the model named by BUGBAIT_JUDGE_URL and BUGBAIT_JUDGE_MODEL, as `mutate --check --judge` would. It prints
+the precision (of the rows judged likely-equivalent, how many are labelled equivalent) and the recall (of the rows labelled
+equivalent, how many were judged likely-equivalent), the counts, the model and the date. A row whose call fails is unscored,
+listed, and left out of both; a rate with nothing to divide by prints n/a. Exit 0 when it ran; 2 for a usage problem or a
+line of FILE.jsonl that is not a row (the message names the line).
+"""
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))      # a checkout: the repo root, for bugbait/ (an install finds it in site-packages)
+from bugbait import judge  # noqa: E402
+
+FIELDS = ("file", "old", "new", "label")
+
+
+def read_rows(path):
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as e:
+                raise ValueError(f"line {n}: not JSON ({e})")
+            if not isinstance(row, dict):
+                raise ValueError(f"line {n}: not an object")
+            for f in FIELDS:
+                if not isinstance(row.get(f), str):
+                    raise ValueError(f"line {n}: {f!r} is missing or not a string")
+            if row["label"] not in judge.LABELS:
+                raise ValueError(f"line {n}: label {row['label']!r} is not one of {', '.join(judge.LABELS)}")
+            if not isinstance(row.get("context", ""), str):
+                raise ValueError(f"line {n}: 'context' is not a string")
+            row.setdefault("context", "")
+            rows.append(row)
+    return rows
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__) if argv[:1] in (["-h"], ["--help"]) else sys.stderr.write("usage: judge-score FILE.jsonl\n")
+        return 0 if argv[:1] in (["-h"], ["--help"]) else 2
+    try:
+        url, model = judge.config()
+    except ValueError as e:
+        sys.stderr.write(f"judge-score: {e}\n"); return 2
+    try:
+        rows = read_rows(argv[0])
+    except OSError as e:
+        sys.stderr.write(f"judge-score: {argv[0]}: {e.strerror}\n"); return 2
+    except ValueError as e:
+        sys.stderr.write(f"judge-score: {argv[0]}: {e}\n"); return 2
+    secs = judge.timeout_from()
+    res = judge.score(rows, lambda r: judge.ask(url, model, r["file"], r["old"], r["new"], r["context"], secs)[0])
+    n = len(rows)
+    print(f"model: {model}")
+    print(f"date: {judge.today()}")
+    print(f"rows: {n} (scored {res['scored']}, unscored {len(res['unscored'])})")
+    print("labels: " + ", ".join(f"{k} {v}" for k, v in res["labels"].items()))
+    print(f"likely-equivalent and equivalent (tp): {res['tp']}")
+    print(f"likely-equivalent but not equivalent (fp): {res['fp']} (killed {res['fp_by_label']['killed']}, accepted {res['fp_by_label']['accepted']})")
+    print(f"likely-observable but equivalent (fn): {res['fn']}")
+    print(f"likely-observable and not equivalent (tn): {res['tn']}")
+    print(f"precision: {judge.fmt_rate(res['precision'])} ({res['tp']}/{res['tp'] + res['fp']})")
+    print(f"recall: {judge.fmt_rate(res['recall'])} ({res['tp']}/{res['tp'] + res['fn']})")
+    for i, why in res["unscored"]:
+        print(f"unscored row {i}: {why}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

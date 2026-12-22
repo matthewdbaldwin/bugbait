@@ -1,0 +1,57 @@
+[
+ {
+  "name": "calc.x_total__mutmut_1",
+  "status": "survived",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,5 +1,5 @@\n def total(price, qty):\n     cost = price * qty\n-    if qty >= 10:\n+    if qty > 10:\n         cost = cost * 0.9\n     return round(cost, 2)"
+ },
+ {
+  "name": "calc.x_total__mutmut_2",
+  "status": "killed",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,5 +1,5 @@\n def total(price, qty):\n     cost = price * qty\n     if qty >= 10:\n-        cost = cost * 0.9\n+        cost = cost * 1.9\n     return round(cost, 2)"
+ },
+ {
+  "name": "calc.x_total__mutmut_3",
+  "status": "killed",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,5 +1,5 @@\n def total(price, qty):\n-    cost = price * qty\n+    cost = price + qty\n     if qty >= 10:\n         cost = cost * 0.9\n     return round(cost, 2)"
+ },
+ {
+  "name": "calc.x_clamp__mutmut_4",
+  "status": "survived",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,5 +1,5 @@\n def clamp(x, lo, hi):\n-    if x < lo:\n+    if x <= lo:\n         return lo\n     if x > hi:\n         return hi"
+ },
+ {
+  "name": "calc.x_clamp__mutmut_5",
+  "status": "killed",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,6 +1,6 @@\n def clamp(x, lo, hi):\n     if x < lo:\n-        return lo\n+        return hi\n     if x > hi:\n         return hi\n     return x"
+ },
+ {
+  "name": "calc.x_gap__mutmut_6",
+  "status": "no tests",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,2 +1,2 @@\n def gap(a, b):\n-    return a + b\n+    return a - b"
+ },
+ {
+  "name": "calc.x_clamp__mutmut_7",
+  "status": "killed",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,6 +1,6 @@\n def clamp(x, lo, hi):\n     if x < lo:\n         return lo\n-    if x > hi:\n+    if x >= hi:\n         return hi\n     return x"
+ },
+ {
+  "name": "calc.x_total__mutmut_8",
+  "status": "timeout",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -2,4 +2,4 @@\n     cost = price * qty\n     if qty >= 10:\n         cost = cost * 0.9\n-    return round(cost, 2)\n+    return round(cost, 3)"
+ },
+ {
+  "name": "calc.x_total__mutmut_9",
+  "status": "survived",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,5 +1,6 @@\n def total(price, qty):\n     cost = price * qty\n+    cost = cost\n     if qty >= 10:\n         cost = cost * 0.9\n     return round(cost, 2)"
+ },
+ {
+  "name": "calc.x_clamp__mutmut_10",
+  "status": "suspicious",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -3,4 +3,4 @@\n         return lo\n     if x > hi:\n         return hi\n-    return x\n+    return None"
+ },
+ {
+  "name": "calc.x_clamp__mutmut_11",
+  "status": "killed",
+  "diff": "--- calc.py\n+++ calc.py\n@@ -1,2 +1,2 @@\n def clamp(x, lo, hi):\n-    nothing here matches the file\n+    if x < lo:"
+ }
+]

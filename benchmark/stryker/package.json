@@ -1,0 +1,8 @@
+{
+  "name": "benchmark-stryker",
+  "version": "1.0.0",
+  "private": true,
+  "devDependencies": {
+    "@stryker-mutator/core": "10.2.0"
+  }
+}

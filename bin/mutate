@@ -1,0 +1,2095 @@
+#!/usr/bin/env python3
+"""mutate FILE OLD NEW -- CMD...   Does a test notice this change? Applies one text change, runs CMD,
+then puts the file back byte for byte, whatever happens (exit, Ctrl-C, a crash in CMD).
+
+  CAUGHT    CMD failed with the change in: the tests see this behaviour. Exit 0.
+  SURVIVED  CMD passed with the change in: nothing checks it. Exit 1.
+  FLAKY (--batch only) CMD failed with the change in and failed again on an unchanged rerun (a flaky test, a rerun killed by --timeout or one that could not start): the failure is not a catch. Counted as not run, exit 2.
+  UNRESOLVED (--shards only) a catch by --timeout that was killed by it again when run alone: the suite never said the change was noticed. Exit 2.
+  NO-COVERAGE (--batch only) no test ran the changed line, so nothing was run: counted as survived. Exit 1.
+  Exit 2 is a usage problem (FILE unreadable or not writable, OLD empty, OLD or NEW not encodable as UTF-8, OLD
+  missing, or present more than once without --all; nothing is run),
+  a red baseline (CMD also fails with the file unchanged, so its failure says nothing about the change)
+  or a CMD that could not run (exit 126/127, or no such program): none of those is a catch.
+  Exit 3: the file was not restored; stderr names the saved copy of the original. That includes a FILE, or its
+  directory, that became a symbolic link while CMD ran: the original is not written through it (a FILE that was
+  a link before the run is written through, as before). In a --batch, a FILE that became a link while an earlier
+  CMD ran (the baseline, or another mutation's) is not changed at all, and the exit is 3 too.
+
+  mutate src/server.js "x.start();" "" -- npx jest tests/wiring.test.js
+  mutate -a FILE OLD NEW -- CMD...   replace every occurrence
+  mutate --timeout 90 FILE OLD NEW -- CMD...   a CMD still running after 90 s is killed (with its children): CAUGHT
+  mutate --batch FILE.json -- CMD... many mutations, one baseline run of CMD first
+  mutate --batch FILE.json             every entry carries its own "cmd"
+  mutate --check FILE.json             runs nothing: is each entry's OLD in its FILE exactly once?
+  mutate --check FILE.json --judge     and ask a model about each entry the checks pass (advice only; see below)
+  mutate --check FILE.json --limits [-- CMD...]   and is the batch's shape one --limits takes? (CMD is judged, never run)
+  mutate --batch FILE.json --limits -- CMD...      the same refusal before anything runs, then the batch
+  mutate --isolate --batch FILE.json [-- CMD...]   the batch runs in a throwaway copy of this working tree
+  mutate --isolate --shards N --batch FILE.json [-- CMD...]   the same, N mutations at a time
+  mutate --batch FILE.json --report OUT.sarif [-- CMD...]   also write the mutants nothing caught as a SARIF 2.1.0 file
+  mutate --assertion-only FILE OLD NEW -- CMD...   CAUGHT only if the test failed on an assertion
+  (--timeout, --batch, --report, --isolate, --shards, --allow-conflicts, --link-env, --limits, --no-coverage-map, --per-test, --assertion-only and -a may come in any order before the `--`)
+
+--batch takes a JSON list of {"file", "old", "new", "line"?, "all"?, "id"?, "label"?, "cmd"?}. It runs each
+distinct CMD once unchanged (a red or unrunnable one refuses the whole batch), then once per mutation,
+one verdict line each and a summary:
+  1/2 CAUGHT src/a.js: 'x.start();' -> ''
+  2/2 SURVIVED [m2 ok-check] src/b.js: 'ok' -> 'no'
+  1 caught, 1 survived, 0 not run
+"cmd" (a string, run with sh -c from the current directory, like CMD) replaces `-- CMD` for that entry;
+`-- CMD` may be left out when every entry has one (an entry with neither is a usage error, exit 2, and
+nothing runs). "id" (string or number) and "label" (string) are only shown, in [brackets] after the verdict.
+"line" (a whole number, not with "all") changes the occurrence of OLD that starts on that line of FILE, so OLD may repeat
+elsewhere; OLD must start exactly once on that line. The verdict line then names FILE:LINE.
+"timeout" (positive seconds) replaces --timeout for that entry, and its command's baseline runs under the
+smallest timeout of the entries that use it.
+
+--report OUT.sarif (with --batch, also with --isolate and --shards): after the run, write the mutants nothing caught as a SARIF 2.1.0
+file: one result per SURVIVED, NO-COVERAGE, UNRESOLVED (warning), NOT-RUN or FLAKY (error) entry, with its file, the line it changes, and the
+mutant in the message and in properties.mutant; a CAUGHT entry is not listed. FILE is relative to where mutate started, or a file:// URI
+outside it. An unwritable OUT refuses the batch (exit 2, nothing runs); a batch that is refused or crashes leaves no file, and an old
+one at OUT is removed first. The exit codes are unchanged. See docs/ci-survivors.md.
+
+--check FILE.json validates the file the same way, then prints one line per entry, OK when OLD occurs
+exactly once in FILE (at least once with "all": true, exactly once on "line" when given), else BAD naming the count, and a summary. In a Python
+FILE (*.py, or a first line `#!...python`) two more changes are BAD: one whose text no longer compiles ("does not parse": any suite catches
+it), and one that parses to the same syntax tree as the original ("leaves the program the same": only comments, spacing, line breaks or
+brackets differ, so no suite can catch it). When the original itself does not parse, only the first is judged. The same two checks run on a
+TypeScript or JavaScript FILE (.ts .tsx .mts .cts .js .jsx .mjs .cjs) by transpiling the original and the mutant with the nearest node_modules'
+esbuild, else its typescript: BAD "the change does not parse" or "leaves the compiled output the same" (comments, spacing, line breaks and
+types are gone from the output). esbuild is given no tsconfig, so a project that keeps unused imports (verbatimModuleSyntax) is judged by the defaults. No esbuild or typescript, a tool that fails to run, or an original that does not transpile, gives no verdict. Other languages: neither.
+--judge (only with --check) adds a model rung after those rules: for each entry that is OK, one more advisory line, from a chat
+model that sees the entry's old and new text and a few lines around it: `LIKELY-EQUIVALENT (MODEL): REASON` (no test could tell the
+two apart), `LIKELY-OBSERVABLE (MODEL): REASON`, or `JUDGE-UNAVAILABLE (WHY)` (endpoint down, an HTTP error, a reply that is not a
+verdict). It is advice only: no entry is dropped or reordered, the OK/BAD lines, the summary and the exit code are the same as without
+it. The model is named by BUGBAIT_JUDGE_URL (the endpoint, ending /api/chat for Ollama or /chat/completions for an OpenAI-style
+server) and BUGBAIT_JUDGE_MODEL; with --judge and either unset, exit 2. Without --judge nothing is sent anywhere; with it, each
+entry sends the file's path relative to the project (never an absolute one), the old and new text and 3 lines of context each side.
+After two asks in a row that get no answer (refused, unreachable, timed out; BUGBAIT_JUDGE_TIMEOUT seconds each, default 120) the
+remaining entries print `JUDGE-UNAVAILABLE (skipped: endpoint not answering)` without being sent; an answer of any kind resets the count.
+Exit 0 when every entry is OK, else 2. Nothing is changed and no CMD runs (a TypeScript or JavaScript FILE runs the tree's own esbuild or typescript to transpile); no `-- CMD` is taken (with --limits one is, and only judged).
+
+--limits (with --check or --batch): a batch a review step can afford. An entry is refused when it is the 19th or later
+("--limits: more than 18 entries"), when its OLD's first occurrence starts on the same line of the same file (by real path) as an
+earlier entry's ("--limits: on the same line as entry J (FILE:L); one entry per line"; entries whose spans only overlap are taken),
+or when its test command (its own "cmd", else CMD) runs a whole suite ("--limits: its test command runs the full suite (SHAPE);
+scope it to the module under test"). The full-suite shapes: tests/run_all.py without --only; python -m unittest with no test
+names, or with discover unless -p names one file (no glob character); pytest (or python -m pytest) with no test path or node id; npm, yarn or pnpm test (or run test) with
+no test file; jest or vitest with no test file (bare, through npx, or from node_modules/.bin). Each part of a && || ; | list is
+judged, after leading reserved words (do, then, else, {, ! ...), time, VAR=val words, env and timeout, and through every
+`sh -c STR` layer; python's own options (-u, -W ARG, -X OPT ...) are skipped. --check prints such an entry as BAD
+with that reason. --batch refuses the whole batch before any snapshot, copy or baseline: "mutate: --limits refuses the batch:
+entry I: REASON; ...; nothing was run", exit 2. Without --limits none of this is checked.
+
+Coverage-map selection (--batch): for an entry whose FILE is Python (*.py, or a #! line naming python) and whose command
+is exactly `[VAR=val...] python3 -m unittest [-f|-b|-c|-v|-q] NAME...` (at least one NAME, no other option, no discover, no shell syntax) or
+`[VAR=val...] python3 -m pytest [FLAG...] PATH...` (at least one PATH: a file, a node id or a directory; FLAGs are -q -qq -v -vv -x
+-s -l -ra -rA --noconftest --doctest-modules or --name=value, so not -k, -m, -p, -n or --pyargs; pytest must be importable by that python), the batch
+first runs that command once more under a sys.monitoring line trace (Python 3.12+), after its baseline, and notes which
+test module ran each line. For pytest a "module" is a test file, and only a test's own call phase counts: a line run in a fixture, in
+setup or teardown or while collecting is "outside any test" and runs the whole command. A pytest directory argument is narrowed to
+the covering tests; the flags are kept. A Python child started by a test with PYTHONPATH intact is traced too, its lines filed under that test's
+module. A mutation then runs only the NAMEs (pytest: PATHs) whose module ran a line of OLD (every occurrence with "all"), in the command's own
+order, the options and VAR=val words kept. When no test module ran an executable line of OLD, the entry prints
+  2/3 NO-COVERAGE [id label] FILE: 'old' -> 'new' (no test module executed line L; not run)
+and counts as survived (exit 1): nothing checks it. The whole command runs, as before, for an OLD with no executable line (a
+comment), a file the trace never saw, a line run outside any test (import time, setUpClass), and every entry of a command whose
+traced run failed or timed out (4 x --timeout; stderr says "the coverage run of CMD failed (...); its entries run the whole CMD").
+The same holds for a jest or vitest command (`[VAR=val...] [npx] jest|vitest [run] [FLAG...] TESTFILE...`, flags as in the README) and a
+JavaScript or TypeScript FILE: one coverage run per test file (coverage-final.json) maps each statement line to the test files that ran it.
+--no-coverage-map turns the selection off. --per-test makes it finer: the trace then records each test (a unittest test id, a pytest node id)
+and a mutation runs only the tests that ran its line, in the order the whole run ran them (more than 200 tests, or 20000 characters of
+them, run by the NAMEs or PATHs you gave instead, a class, module or package, not always the test file; a test `unittest` cannot load by
+name alone, such as one in a module with load_tests, counts as its module). The map also takes `unittest` with -f -b -c -v -q (or --failfast
+--buffer --catch --verbose --quiet) and pytest with --noconftest or --doctest-modules, with or without --per-test; such a command used to run whole.
+A test that only READS the source file as text (a self-check of its contents) or runs the code in a child with PYTHONPATH dropped does not
+count as reaching the line, so with --per-test a mutation only such a test catches reads SURVIVED; without it the whole test file runs. The trace misses a child whose environment drops PYTHONPATH (env -i, or env= without
+it), one killed by a signal, and one that exec()s: a line only such a child runs reads NO-COVERAGE, so pass --no-coverage-map
+for such a suite. With --shards each worker traces in its own copy, so the trace costs one extra run per worker.
+For jest and vitest a line run only by a child process (a test that spawns `node cli.js`) is not instrumented and reads NO-COVERAGE, and so does a
+line whose transform has no source map; pass --no-coverage-map for such a suite. A coverage threshold in the runner's config fails every per-file
+coverage run, and the batch then runs whole.
+Flake guard (--batch): each CAUGHT (not a --timeout kill) is followed by one run of CMD on the unchanged file; if that fails too the mutation is printed
+FLAKY, counted in "not run", reported like NOT-RUN and never stored in the verdict cache. A survivor or a cached verdict costs no extra run: a suite pays one extra run per fresh catch. Single mode already
+runs the baseline after a failure, so a failure it repeats exits 2 as "baseline red".
+MUTATE_VERDICT_CACHE=DIR (--batch): CAUGHT and SURVIVED verdicts are stored in DIR and reused, printed with "cached" at the end of the line, when the mutated file's bytes, the change (old, new, line), the command and every test file in the git tree (under test/tests/__tests__/spec, or named test_*, *_test.*, *.test.*, *.spec.*) are the same; a catch by --timeout is never stored. Outside a git tree it does nothing. A source file other than the mutated one is not in the key.
+A mutation that cannot be applied (FILE unreadable or not writable, OLD empty, missing or ambiguous,
+OLD or NEW not encodable as UTF-8) prints NOT-RUN and the rest still run. Exit 3 if any
+file could not be restored (the batch stops there), else 2 if anything was not run or UNRESOLVED (the summary then ends ", N unresolved"), else 1 if any
+survived, else 0.
+
+--isolate (--batch only): the batch edits files in place, so the working tree is off limits for the whole
+run. With --isolate it runs in a throwaway copy instead, and the tree stays free to edit: a detached
+`git worktree` of the current state (`git stash create`, so staged and unstaged edits are in it), with
+untracked files copied and ignored ones (node_modules, build caches) linked, not copied (an
+untracked nested repo is copied whole, its ignored files too). Files named like an env file (.env, .env.*,
+*.env, .envrc), ignored or untracked, are left out of the copy; --link-env puts them in (ignored ones linked,
+untracked ones copied) for a suite that needs them. That keeps them off CMD's relative paths, not out of its
+reach: a tracked env file is in the copy, so is one inside an ignored directory or an untracked nested repo,
+and CMD runs as you, so it can still open the real file by its absolute path. The batch
+and CMD run from the same subdirectory of the copy, and an entry's absolute FILE inside the tree (also
+through a symlinked path) is moved into the copy. Two ways still reach the real tree: a CMD that names it
+by absolute path (give CMD relative paths), and anything CMD writes into an ignored directory (dist/,
+coverage/, caches), which is a link to the real one. The copy is removed at the end, whatever happens. Exit 2, nothing run, outside a git working tree.
+Exit 2, nothing run, also when a node_modules in the tree (the root's, web/'s, any) is a symbolic link that resolves
+outside the tree, as a worktree linked to the main checkout's install is: stderr names each link and its target. That
+install is often releases behind this tree's lockfile, so the suite would test other libraries. Give the tree its own
+install (run its install command there). A link that stays inside the tree is taken.
+Exit 2, nothing run, also when the tree has unmerged paths (an unfinished merge): stderr names them. `git stash create`
+cannot save such a tree, and the hand snapshot that stands in for it copies the conflict markers into the throwaway tree,
+so the suite would judge a file that is not code and every verdict would be about that. `--allow-conflicts` answers the
+refusal: the tree is then snapshotted as it stands, markers and all, for a run that means exactly that.
+
+--timeout SECS (single or --batch): a mutation can turn a loop endless, and a hung CMD would stall the
+run for good. CMD runs in its own process group; past SECS the whole group is killed and the verdict is
+CAUGHT (a hang is a test failing to finish: a suite that notices nothing finishes). The unchanged baseline run
+gets the same limit. A baseline that times out says nothing about the tests: it prints "baseline timed out (infra,
+nothing tested)" and exits 9, not 2 ("baseline red"). Pick SECS from the baseline's own time, with room.
+
+Prints the last lines of CMD's output so a failure's reason is visible without the whole log,
+then the verdict as the last line. Check the exit code, not the text: `mutate … | tail -1`
+returns tail's status unless the shell has `set -o pipefail`.
+
+--shards N (with --isolate --batch): N workers run the batch at once, each in its own copy of the tree, and the
+output is what the serial run prints: one verdict line per mutation in batch order, the same summary and exit
+code. Entry i (numbered from 1 as in the output) goes to worker (i-1) mod N. Each worker has its own TMPDIR and MUTBOX_WORKER=0..N-1 (a suite that
+binds a port or a database reads that number, as Stryker's STRYKER_MUTATOR_WORKER does), and runs the baseline
+before its first mutation, all at the same time: a red baseline in any worker refuses the whole run (exit 2,
+"shard K of N refused"), which is how a collision between workers shows. A mutation that SURVIVED under load is
+run again, alone and in turn, before it is reported, and so is one CAUGHT only by --timeout (a CMD at the limit
+when N run at once may pass alone). A survivor that the serial re-run catches is printed CAUGHT with "serial re-check"
+in its brackets; a timeout catch that passes alone is printed SURVIVED with "serial re-check" and says the timeout
+did not repeat; a timeout catch that repeats alone is printed UNRESOLVED (\"the timeout repeated alone\"), counted apart (\", N unresolved\" ends the summary only when N > 0), and makes the run exit 2: the suite never said the change was noticed. The re-run has MUTBOX_WORKER=0, and when it cannot run (red
+baseline, a crash) stderr says so and the lines stay as the shards found them. Any other CAUGHT is not re-run: a
+worker that failed only because another worker disturbed it would read as caught, so give a suite that uses a
+fixed port or database its worker number. Workers share the ignored directories (dist/, coverage/, caches) that
+--isolate links, so a suite that writes there can disturb another worker, and its baseline need not show it. A
+file that could not be restored (exit 3) ends the run at once with no verdict lines, where the serial run has
+printed those before it. An entry whose FILE the copies do not keep apart (a path outside the working tree, an ignored
+file or directory such as dist/, which --isolate links to the real tree, or a symbolic link with an absolute target, which a
+copy keeps pointing at the real tree) refuses the run: exit 2, naming the entry, nothing run, because every worker would
+edit that one file at once; run such a batch without --shards. A link with a relative target that stays in the tree is taken. A signal (Ctrl-C, SIGTERM)
+acts once: a second one while the copies are being taken down is ignored, so that it cannot cut the removal short.
+
+--assertion-only (single mutation only; CMD must print a jest or vitest `--json` report on stdout): a
+non-zero CMD is not always a test noticing the change. The report says why, and the verdict is
+  CAUGHT         (exit 0) a test failed on an assertion (jest "expect(received)...", vitest/chai AssertionError)
+  SYNTAX-ERROR   (exit 4) a suite did not load: SyntaxError, "Parse failure", "unexpected token"
+  LOAD-ERROR     (exit 5) a suite did not load: "Cannot find module/package", "Failed to resolve/load"
+  TIMEOUT        (exit 6) CMD was killed by --timeout, or a test timed out ("Exceeded timeout", "timed out")
+  RUNTIME-ERROR  (exit 7) a test threw TypeError or ReferenceError instead of failing an assertion
+  UNCLASSIFIED   (exit 8) CMD failed but the report is missing or names no cause (vitest 4.1 does not name
+                 a per-test timeout in its JSON, so that lands here)
+One real assertion failure anywhere in the report makes it CAUGHT. When no assertion failed but the report
+holds several causes, the first of SYNTAX-ERROR, then LOAD-ERROR, then TIMEOUT, then RUNTIME-ERROR wins: a
+suite that could not load says the change broke the code itself, which outranks a single test that hung or
+threw. A CMD killed by --timeout is TIMEOUT whatever its report says. Colour codes in the report's messages
+(FORCE_COLOR=1) are ignored. Run only the test file under gate in CMD: an assertion failure in any
+suite CMD runs counts as CAUGHT, even one from a file other than the one under gate.
+The other exit codes are as before: SURVIVED is 1, a usage error or red baseline is 2, and a file
+that could not be restored is 3. A baseline killed by --timeout is 9 (single, --batch, and --shards when every refusing worker was killed). Without the option every non-zero CMD is CAUGHT, as before.
+"""
+import ast, atexit, contextlib, fcntl, hashlib, importlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile
+
+TIMED_OUT = 124           # timeout(1)'s own answer for a command it had to kill
+BASELINE_TIMEOUT = 9      # exit: the unchanged baseline was killed by --timeout (infra: nothing was tested), not red
+
+CANNOT_RUN = (126, 127)   # the shell's "not executable" and "not found": CMD never ran, so nothing was tested
+_restore_now = [None]     # restores the file that is currently mutated; the signal handlers call it
+_timeout = [None]         # seconds CMD may run (--timeout); None = no limit
+_allow_conflicts = [False]   # --allow-conflicts: snapshot a tree with unmerged paths anyway (--isolate)
+_link_env = [False]          # --link-env: put env files into the --isolate copy (left out otherwise)
+
+# --assertion-only: verdict -> exit code (CAUGHT and SURVIVED keep their usual 0 and 1)
+ASSERTION_EXIT = {"CAUGHT": 0, "SYNTAX-ERROR": 4, "LOAD-ERROR": 5, "TIMEOUT": 6, "RUNTIME-ERROR": 7, "UNCLASSIFIED": 8}
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_ASSERTION = re.compile(r"\A\s*(?:\w+: )?expect\(|AssertionError")     # jest "Error: expect(received)...", vitest/chai/node
+_SYNTAX = re.compile(r"SyntaxError|Parse failure|Parse failed|unexpected token", re.I)
+_LOAD = re.compile(r"Cannot find (?:module|package)|Failed to (?:resolve|load)")
+_TIMEOUT = re.compile(r"Exceeded timeout|timed out", re.I)
+_RUNTIME = re.compile(r"\A\s*(?:Error: )?(?:TypeError|ReferenceError)")
+
+class NoRestore(Exception):
+    """The file could not be put back; the message names where the original is saved."""
+
+_private = []
+
+
+def _env():
+    """CMD's environment, with Python bytecode neither written nor read. A same-size, same-second edit
+    left the old .pyc in use and a mutant read SURVIVED; PYTHONDONTWRITEBYTECODE alone
+    still reads an old .pyc, so the cache prefix points at a path that never exists, under a private
+    (0700, random) directory rather than a guessable one in /tmp. LOCAL_FIRST_LOG_DIR (where a tool under test may
+    write its own log rows) points there too, whatever the caller has, so a mutant run cannot write into a shared log."""
+    if not _private:
+        _private.append(tempfile.mkdtemp(prefix="mutate-"))
+        atexit.register(shutil.rmtree, _private[0], True)
+    return {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": os.path.join(_private[0], "no-pycache"),
+            "LOCAL_FIRST_LOG_DIR": os.path.join(_private[0], "delegations")}
+
+
+def _run(cmd):
+    """Run CMD; a program that cannot even start counts as 127, like the shell's own answer.
+    With a timeout, CMD runs in its own process group and a hang kills the whole group (npx -> jest -> workers)."""
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                start_new_session=_timeout[0] is not None, env=_env())
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 127, f"{cmd[0]}: {e.strerror}\n")
+    try:
+        out, _ = proc.communicate(timeout=_timeout[0])
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:   # the group exited just as the limit hit
+            pass
+        out, _ = proc.communicate()
+        res = subprocess.CompletedProcess(cmd, TIMED_OUT, (out or "") + f"\nmutate: killed after {_timeout[0]:g}s\n")
+        res.killed = True
+        return res
+    return subprocess.CompletedProcess(cmd, proc.returncode, out)
+
+def _tail(res):
+    return "\n".join(res.stdout.strip().splitlines()[-6:])
+
+def _reports(text):
+    """Every jest/vitest --json report in CMD's output: an object whose first key is a numTotal/numFailed... count."""
+    dec = json.JSONDecoder()
+    for m in re.finditer(r'\{\s*"num[A-Za-z]+"', text):
+        try:
+            obj, _ = dec.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("testResults"), list):
+            yield obj
+
+def classify(res):
+    """--assertion-only: why did a non-zero CMD fail? One of ASSERTION_EXIT's verdicts. CAUGHT needs a positively
+    identified assertion failure; anything else is named by its cause, and a failure with no readable cause is UNCLASSIFIED."""
+    if getattr(res, "killed", False):
+        return "TIMEOUT"
+    causes = set()
+    for rep in _reports(res.stdout):
+        for suite in rep["testResults"]:
+            if not isinstance(suite, dict) or suite.get("status") != "failed":
+                continue
+            asserts = [a for a in suite.get("assertionResults") or [] if isinstance(a, dict) and a.get("status") == "failed"]
+            # A suite that failed to load has no assertion results, only its own message.
+            texts = [m for a in asserts for m in (a.get("failureMessages") or []) if isinstance(m, str)] or [str(suite.get("message") or "")]
+            for t in texts:
+                t = _ANSI.sub("", t)   # jest under FORCE_COLOR=1 colours the message itself; the escapes sit inside the JSON strings
+                if _ASSERTION.search(t):
+                    return "CAUGHT"
+                causes.add("SYNTAX-ERROR" if _SYNTAX.search(t) else "LOAD-ERROR" if _LOAD.search(t) else "TIMEOUT" if _TIMEOUT.search(t)
+                           else "RUNTIME-ERROR" if _RUNTIME.search(t) else "UNCLASSIFIED")
+    for verdict in ("SYNTAX-ERROR", "LOAD-ERROR", "TIMEOUT", "RUNTIME-ERROR"):
+        if verdict in causes:
+            return verdict
+    return "UNCLASSIFIED"
+
+_children = []   # the shard workers of a --shards run; a signal reaches them too
+_stopping = [False]
+
+def _on_signal(*_):
+    """Stop: tell the workers, put the file back, exit 130. Only the first signal does it. A group Ctrl-C reaches a
+    worker twice (the tty, and the SIGTERM its parent forwards), a second Ctrl-C a third time, and a SystemExit raised
+    again inside the cleanup `finally` aborted `git worktree remove` and left the copy registered."""
+    if _stopping[0]:
+        return
+    _stopping[0] = True
+    for c in _children:
+        try:
+            c.send_signal(signal.SIGTERM)    # each restores its file and removes its copy, then exits 130
+        except OSError:
+            pass
+    if _restore_now[0]:
+        try:
+            _restore_now[0]()
+        except NoRestore:
+            pass   # the finally in apply_and_run retries it, and reports it (exit 3) if it fails again
+    sys.exit(130)
+
+def _baseline(cmd, name=""):
+    """Run CMD on the unchanged tree. Returns an error message when its result could not mean anything.
+    NAME, when given, says which command (a batch with per-entry commands has several)."""
+    base = _run(cmd)
+    which = f" [{name}]" if name else ""
+    if base.returncode in CANNOT_RUN:
+        return base, f"mutate: CMD{which} could not run (exit {base.returncode}); nothing was tested"
+    if getattr(base, "killed", False):   # --timeout killed it: slow box or short limit, not a failing suite
+        return base, f"mutate: baseline timed out (infra, nothing tested): CMD{which} was killed after {_timeout[0]:g}s without the change; raise --timeout or check the box, then rerun"
+    if base.returncode:
+        return base, f"mutate: baseline red (exit {base.returncode}): CMD{which} fails without the change, so nothing was caught; fix it and rerun"
+    return base, None
+
+def _baseline_exit(base):
+    return BASELINE_TIMEOUT if getattr(base, "killed", False) else 2
+
+def _starts_on(data, old_b, line):
+    """The offsets of OLD's occurrences that start on LINE (1-based) of DATA."""
+    hits, at = [], data.find(old_b)
+    while at >= 0:
+        if data.count(b"\n", 0, at) + 1 == line:
+            hits.append(at)
+        at = data.find(old_b, at + 1)
+    return hits
+
+def _changed(data, old_b, new_b, at):
+    """DATA with the change in: the one occurrence at offset AT, or every occurrence when AT is None."""
+    return data.replace(old_b, new_b) if at is None else data[:at] + new_b + data[at + len(old_b):]
+
+def _prepare(path, old, new, all_, line=None):
+    """Read FILE and check the change. Returns (original, old_bytes, new_bytes, offset or None), or a usage message (str)."""
+    try:
+        with open(path, "rb") as fh:
+            original = fh.read()
+    except OSError as e:
+        return f"mutate: {path}: {e.strerror}"
+    except ValueError as e:   # open() refuses a name with an embedded NUL
+        return f"mutate: {path!r}: {e}"
+    if old == "":
+        return "mutate: OLD is empty; give the text to change"
+    try:
+        old_b, new_b = old.encode(), new.encode()
+    except UnicodeEncodeError:
+        return f"mutate: OLD and NEW must be text that encodes as UTF-8 (got {old!r} -> {new!r})"
+    if line is not None:
+        hits = _starts_on(original, old_b, line)
+        if len(hits) != 1:
+            return f"mutate: {old!r} starts {len(hits)} times on line {line} of {path}; it must start there once"
+        return original, old_b, new_b, hits[0]
+    n = original.count(old_b)
+    if n == 0:
+        return f"mutate: {old!r} is not in {path}"
+    if n > 1 and not all_:
+        return f"mutate: {old!r} occurs {n} times in {path}; make it unique or pass -a"
+    return original, old_b, new_b, None
+
+def _place(path):
+    """(is FILE a link, the real path of its directory), compared before and after CMD runs."""
+    try:
+        return os.path.islink(path), os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    except (OSError, ValueError):
+        return None, None
+
+def apply_and_run(path, old, new, all_, cmd, place=None, line=None):
+    """Apply one change, run CMD, restore. Returns ("usage", msg), ("norestore", msg) or ("ran", result).
+    PLACE is _place(path) as the batch first saw it, before any CMD ran: a FILE that has since become a link (or whose directory
+    has) is not touched at all, since the change would be written wherever an earlier CMD pointed it."""
+    if place is not None and _place(path) != place:
+        return "norestore", (f"mutate: {path} or its directory became a link while an earlier CMD ran (the baseline or a mutation); "
+                             f"nothing was written to it")
+    prepared = _prepare(path, old, new, all_, line)
+    if isinstance(prepared, str):
+        return "usage", prepared
+    original, old_b, new_b, at = prepared
+    backup = None
+    try:
+        backup = tempfile.NamedTemporaryFile(delete=False, prefix="mutate-", suffix=".orig")
+        backup.write(original); backup.close()
+    except OSError as e:
+        return "usage", f"mutate: cannot save a copy of {path}: {e.strerror}"
+    except BaseException:   # a signal while the copy is being made: the file is untouched, so only the copy is left
+        if backup:
+            backup.close()
+            os.unlink(backup.name)
+        raise
+
+    was_link, where = place or _place(path)
+
+    def restore():
+        """Write the original back and check it. Verified: delete the saved copy. Not: keep it and say where it is.
+        A FILE (or its directory) that became a link while CMD ran is not written at all: the write would land wherever CMD pointed it."""
+        if _place(path) != (was_link, where):
+            raise NoRestore(f"mutate: FAILED TO RESTORE {path} (it or its directory became a link while CMD ran; nothing was written through it); "
+                            f"the original is saved at {backup.name}")
+        err = ""
+        try:
+            with open(path, "wb") as fh:
+                fh.write(original)
+        except OSError as e:
+            err = f" ({e.strerror})"
+        try:
+            with open(path, "rb") as fh:
+                restored = fh.read() == original
+        except OSError:
+            restored = False
+        if not restored:
+            raise NoRestore(f"mutate: FAILED TO RESTORE {path}{err}; the original is saved at {backup.name}")
+        try:
+            os.unlink(backup.name)
+        except OSError:   # already gone (a signal handler restored first), or TMPDIR is read-only: the file is restored either way
+            pass
+    _restore_now[0] = restore
+    res = write_error = None
+    try:
+        try:
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(_changed(original, old_b, new_b, at))
+            except OSError as e:
+                write_error = e
+            if not write_error:
+                res = _run(cmd)
+        finally:
+            try:
+                restore()
+            finally:
+                _restore_now[0] = None
+    except NoRestore as e:
+        return "norestore", str(e)
+    if write_error:
+        return "usage", f"mutate: {path}: {write_error.strerror}; nothing was run"
+    return "ran", res
+
+def single(path, old, new, all_, cmd, assertion_only=False):
+    kind, out = apply_and_run(path, old, new, all_, cmd)
+    if kind == "usage":
+        sys.stderr.write(out + "\n"); return 2
+    if kind == "norestore":
+        sys.stderr.write(out + "\n"); return 3
+    res = out
+    if res.returncode in CANNOT_RUN:
+        if _tail(res):
+            print(_tail(res))
+        sys.stderr.write(f"mutate: CMD could not run (exit {res.returncode}); nothing was tested\n"); return 2
+    if res.returncode:
+        # A failure only counts as CAUGHT when the unchanged file passes. Checked only here: a pass needs no baseline.
+        base, err = _baseline(cmd)
+        if err:
+            print(_tail(base))
+            sys.stderr.write(err + "\n"); return _baseline_exit(base)
+    tail = _tail(res)
+    # Verdict last, so it's the line to read; the exit code says the same without parsing.
+    if tail:
+        print(tail)
+    if assertion_only and res.returncode:
+        verdict = classify(res)
+        print(f"{verdict} (exit {res.returncode}); {path} restored")
+        return ASSERTION_EXIT[verdict]
+    print(("CAUGHT" if res.returncode else "SURVIVED") + f" (exit {res.returncode}); {path} restored")
+    return 0 if res.returncode else 1
+
+class Entry:
+    """One batch mutation. cmd is an argv list (an entry's own "cmd" becomes sh -c) or None: use the batch CMD."""
+    __slots__ = ("file", "old", "new", "all", "id", "label", "cmd", "timeout", "line")
+
+    def __init__(self, it):
+        self.file, self.old, self.new, self.all = it["file"], it["old"], it["new"], it.get("all", False)
+        self.id, self.label = it.get("id"), it.get("label")
+        self.line = it.get("line")
+        self.cmd = ["sh", "-c", it["cmd"]] if "cmd" in it else None
+        self.timeout = float(it["timeout"]) if "timeout" in it else None   # seconds; None = the batch's --timeout
+
+    def where(self):
+        """FILE, or FILE:LINE when the entry names a line."""
+        return self.file if self.line is None else f"{self.file}:{self.line}"
+
+    def tag(self):
+        """' [id label] ' when either is given, else ' ': goes between the verdict and the file."""
+        parts = [str(x) for x in (self.id, self.label) if x is not None and x != ""]
+        return f" [{' '.join(parts)}] " if parts else " "
+
+def load_batch(spec):
+    """The batch file's mutations as Entry objects; ValueError names what is wrong."""
+    try:
+        with open(spec) as fh:
+            items = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{spec}: {e}")
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{spec}: want a non-empty JSON list of {{file, old, new}}")
+    out = []
+    for i, it in enumerate(items, 1):
+        if not isinstance(it, dict) or not all(isinstance(it.get(k), str) and it.get(k) != "" for k in ("file", "old")) \
+                or not isinstance(it.get("new"), str) or not isinstance(it.get("all", False), bool):
+            raise ValueError(f"{spec}: entry {i} needs string file, old (non-empty) and new, and all as a boolean if present")
+        if "line" in it and (type(it["line"]) is not int or it["line"] < 1):
+            raise ValueError(f"{spec}: entry {i}: line must be a whole number of at least 1")
+        if "line" in it and it.get("all"):
+            raise ValueError(f"{spec}: entry {i}: line and all cannot be used together")
+        if "cmd" in it and not (isinstance(it["cmd"], str) and it["cmd"].strip()):
+            raise ValueError(f"{spec}: entry {i}: cmd must be a non-empty string")
+        if "label" in it and not isinstance(it["label"], str):
+            raise ValueError(f"{spec}: entry {i}: label must be a string")
+        if "id" in it and (isinstance(it["id"], bool) or not isinstance(it["id"], (str, int, float))):
+            raise ValueError(f"{spec}: entry {i}: id must be a string or a number")
+        if "timeout" in it and (isinstance(it["timeout"], bool) or not isinstance(it["timeout"], (int, float))
+                                or not it["timeout"] > 0 or it["timeout"] == float("inf")):
+            raise ValueError(f"{spec}: entry {i}: timeout must be a positive number of seconds")
+        out.append(Entry(it))
+    return out
+
+def _first_line(data, old_b):
+    """The 1-based line where OLD's first occurrence starts in DATA, or None when it is not there."""
+    at = data.find(old_b)
+    return None if at < 0 else data.count(b"\n", 0, at) + 1
+
+_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?\Z")
+
+def _cmd_name(cmd):
+    return cmd[2] if cmd[:2] == ["sh", "-c"] and len(cmd) == 3 else shlex.join(cmd)
+
+# ── coverage-map selection ──────────────────────────────────────────
+
+_no_cov = [False]     # --no-coverage-map: every entry runs its whole CMD
+_per_test = [False]   # --per-test: the map records tests, not test files, so a mutation runs only the tests that ran its line
+_report = [None]      # --report FILE: where the SARIF report goes (absolute), or None
+_cwd0 = [None]        # the directory mutate was started in: the report's paths are relative to it, and --isolate moves away from it
+
+# The traced run of a `python -m unittest NAME...` command: the same NAMEs, loaded and run as unittest.main does, with a
+# sys.monitoring LINE monitor that files each executed (file, line) under the module of the test that was running, or "*"
+# outside any test (import time, setUpClass, tearDownModule). Each location reports once and is then disabled; startTest
+# and stopTest re-enable them all, so each test records every line it runs.
+_COVRUN = r'''
+import json, os, sys, unittest
+out, names = sys.argv[1], sys.argv[2:]
+sys.path[0] = os.getcwd()          # as `python -m` does
+mon = getattr(sys, "monitoring", None)
+if mon is None:
+    sys.stderr.write("python %s has no sys.monitoring (3.12+)\n" % sys.version.split()[0])
+    sys.exit(3)
+os.environ["MUTATE_COV_DIR"] = out     # children (with PYTHONPATH intact) load covsite/sitecustomize.py and record too
+os.environ["MUTATE_COV_MODULE"] = "*"
+seen = {}
+cur = [seen.setdefault("*", {})]
+TOOL = mon.COVERAGE_ID
+mon.use_tool_id(TOOL, "mutate")
+
+def on_line(code, line):
+    cur[0].setdefault(code.co_filename, set()).add(line)
+    return mon.DISABLE
+
+mon.register_callback(TOOL, mon.events.LINE, on_line)
+mon.set_events(TOOL, mon.events.LINE)
+
+def tag(name):
+    cur[0] = seen.setdefault(name, {})
+    os.environ["MUTATE_COV_MODULE"] = name
+    mon.restart_events()
+
+named = {}
+def name_of(test):
+    """The test's own id when `python -m unittest ID` would load exactly this test; else its module (the whole module then runs)."""
+    tid, module = test.id(), type(test).__module__
+    if os.environ.get("MUTATE_COV_EACH") != "1":
+        return module
+    key = (tid, type(test))
+    if key not in named:
+        named[key] = module
+        mod = sys.modules.get(module)
+        if mod is not None and not hasattr(mod, "load_tests"):
+            mon.set_events(TOOL, 0)               # what the loader runs is not a test's work
+            try:
+                got = list(_each(unittest.defaultTestLoader.loadTestsFromName(tid)))
+                if len(got) == 1 and got[0].id() == tid and type(got[0]) is type(test):
+                    named[key] = tid
+            except Exception:
+                pass
+            mon.set_events(TOOL, mon.events.LINE)
+    return named[key]
+
+def _each(suite):
+    for t in suite:
+        if isinstance(t, unittest.TestSuite):
+            yield from _each(t)
+        else:
+            yield t
+
+class Result(unittest.TextTestResult):
+    def startTest(self, test):
+        tag(name_of(test))
+        super().startTest(test)
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        tag("*")
+
+prog = unittest.main(module=None, argv=["python -m unittest"] + names, exit=False,
+                     testRunner=unittest.TextTestRunner(resultclass=Result))
+mon.set_events(TOOL, 0)
+real = {}
+def rp(f):
+    if f not in real:
+        real[f] = os.path.realpath(f)
+    return real[f]
+with open(os.path.join(out, "parent.json"), "w") as fh:
+    json.dump({t: {rp(f): sorted(ls) for f, ls in files.items() if not f.startswith("<")} for t, files in seen.items()}, fh)
+sys.exit(0 if prog.result.wasSuccessful() else 1)
+'''
+
+# The traced run of a `python -m pytest [FLAGS] PATH...` command: pytest runs in this process with a plugin that files each executed
+# (file, line) under the real path of the test file whose `call` phase was running, or "*" outside it (collection, setup, teardown,
+# fixtures), as _COVRUN does for unittest. Same map format, so _select treats both alike.
+_COVRUN_PYTEST = r'''
+import json, os, sys
+out, args = sys.argv[1], sys.argv[2:]
+sys.path.insert(0, os.getcwd())    # as `python -m` does
+mon = getattr(sys, "monitoring", None)
+if mon is None:
+    sys.stderr.write("python %s has no sys.monitoring (3.12+)\n" % sys.version.split()[0])
+    sys.exit(3)
+import pytest
+os.environ["MUTATE_COV_DIR"] = out
+os.environ["MUTATE_COV_MODULE"] = "*"
+seen = {}
+cur = [seen.setdefault("*", {})]
+TOOL = mon.COVERAGE_ID
+mon.use_tool_id(TOOL, "mutate")
+
+def on_line(code, line):
+    cur[0].setdefault(code.co_filename, set()).add(line)
+    return mon.DISABLE
+
+mon.register_callback(TOOL, mon.events.LINE, on_line)
+mon.set_events(TOOL, mon.events.LINE)
+
+def tag(name):
+    cur[0] = seen.setdefault(name, {})
+    os.environ["MUTATE_COV_MODULE"] = name
+    mon.restart_events()
+
+class Tagger:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self, item):
+        name = os.path.realpath(str(getattr(item, "path", None) or item.fspath))
+        tag(name + "::" + item.nodeid.split("::", 1)[1] if "::" in item.nodeid and os.environ.get("MUTATE_COV_EACH") == "1" else name)
+        yield
+        tag("*")
+
+rc = pytest.main(args, plugins=[Tagger()])
+mon.set_events(TOOL, 0)
+real = {}
+def rp(f):
+    if f not in real:
+        real[f] = os.path.realpath(f)
+    return real[f]
+with open(os.path.join(out, "parent.json"), "w") as fh:
+    json.dump({t: {rp(f): sorted(ls) for f, ls in files.items() if not f.startswith("<")} for t, files in seen.items()}, fh)
+sys.exit(int(rc))
+'''
+
+# Loaded by every Python the traced run starts with PYTHONPATH intact: records the child's lines under the test module that
+# started it (MUTATE_COV_MODULE), written at exit. Then it runs the sitecustomize this one shadows (Ubuntu ships one).
+_COVSITE = r'''
+import os, sys
+
+def _mutate_cov():
+    out = os.environ.get("MUTATE_COV_DIR")
+    if not out or getattr(sys, "_mutate_cov", False):    # a nested mutate's covsite chains to this one: record once
+        return
+    sys._mutate_cov = True
+    import atexit, json, random
+    name = os.path.join(out, "child-%d-%08x.json" % (os.getpid(), random.getrandbits(32)))
+
+    def write(obj):
+        try:
+            with open(name, "w") as fh:
+                json.dump(obj, fh)
+        except OSError:
+            pass
+    mon = getattr(sys, "monitoring", None)
+    if mon is None:
+        return write({"error": "python %s has no sys.monitoring" % sys.version.split()[0]})
+    try:
+        mon.use_tool_id(mon.COVERAGE_ID, "mutate")
+    except ValueError as e:
+        return write({"error": "sys.monitoring: %s" % e})
+    tag = os.environ.get("MUTATE_COV_MODULE") or "*"
+    lines = {}
+
+    def on_line(code, line):
+        lines.setdefault(code.co_filename, set()).add(line)
+        return mon.DISABLE
+    mon.register_callback(mon.COVERAGE_ID, mon.events.LINE, on_line)
+    mon.set_events(mon.COVERAGE_ID, mon.events.LINE)
+
+    def dump():
+        mon.set_events(mon.COVERAGE_ID, 0)
+        write({"tag": tag, "files": {os.path.realpath(f): sorted(ls) for f, ls in lines.items() if not f.startswith("<")}})
+    atexit.register(dump)
+
+def _chain():
+    here, after = os.path.dirname(os.path.realpath(__file__)), False
+    for p in sys.path:          # the first sitecustomize after this one's own directory, as Python would have found it
+        try:
+            if os.path.realpath(p or ".") == here:
+                after = True
+                continue
+            if not after:
+                continue
+            cand = os.path.join(p or ".", "sitecustomize.py")
+            if not os.path.isfile(cand):
+                continue
+        except (OSError, ValueError):
+            continue
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_mutate_next_sitecustomize", cand)
+        try:
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        except Exception:
+            pass
+        return
+
+_mutate_cov()
+_chain()
+'''
+
+def _cov_tools(mod="unittest"):
+    """(the traced-run script for MOD, covsite dir), written once into the private directory."""
+    _env()
+    run = os.path.join(_private[0], "covrun.py" if mod == "unittest" else "covrun_pytest.py")
+    site = os.path.join(_private[0], "covsite")
+    if not os.path.exists(run):
+        os.makedirs(site, exist_ok=True)
+        with open(os.path.join(site, "sitecustomize.py"), "w") as fh:
+            fh.write(_COVSITE)
+        with open(run, "w") as fh:
+            fh.write(_COVRUN if mod == "unittest" else _COVRUN_PYTEST)
+    return run, site
+
+def _is_python(path, data):
+    """A Python source: FILE ends in .py, or its first line is a #! line that names python."""
+    if path.endswith(".py"):
+        return True
+    first = data.split(b"\n", 1)[0]
+    return first.startswith(b"#!") and b"python" in first
+
+_SHELL_SYNTAX = re.compile(r"[$`*?\[\]{}~\n]")
+
+# The pytest flags a selected command may carry: ones that take no separate value, and `--name=value`. Any other flag (-k, -m, -p, -n,
+# --pyargs, --lf ...) could change which tests exist or be mistaken for a path, so such a command runs whole. --cov* too: a subset
+# run covers less than the whole one, so a --cov-fail-under threshold would fail every selected run and read as a catch.
+_PYTEST_FLAGS = {"-q", "-qq", "-v", "-vv", "-x", "-s", "-l", "-ra", "-rA", "--noconftest", "--doctest-modules"}
+# unittest options that change reporting or stop at the first failure; -k, -p and the like pick tests and so are not kept
+_UNITTEST_FLAGS = {"-f", "-b", "-c", "-v", "-q", "--failfast", "--buffer", "--catch", "--verbose", "--quiet"}
+_MAX_IDS = 200       # most test ids one narrowed command carries; more run by file
+_MAX_CHARS = 20000   # and the most characters they add to its command line
+_PYTEST_LONG = re.compile(r"--[A-Za-z][A-Za-z0-9-]*=\S*\Z")
+
+def _tokens(cmd):
+    """(vars, toks, sh) for CMD (an argv list or ["sh", "-c", S] with no shell syntax): the leading VAR=val words of an sh -c split off
+    as [(name, value)], the rest as toks. None when the sh -c string has shell syntax."""
+    sh = len(cmd) == 3 and cmd[:2] == ["sh", "-c"]
+    if sh:
+        if _SHELL_SYNTAX.search(cmd[2]):
+            return None
+        lex = shlex.shlex(cmd[2], posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        try:
+            toks = list(lex)
+        except ValueError:
+            return None
+        if any(t and set(t) <= set("();<>|&") for t in toks):
+            return None
+    else:
+        toks = list(cmd)
+    vars_ = []
+    while toks and sh and _ASSIGN.match(toks[0]):
+        name, _, val = toks.pop(0).partition("=")
+        vars_.append((name, val))
+    return vars_, toks, sh
+
+def _cmd_shape(cmd):
+    """(vars, python, names, sh, mod, opts) when CMD (an argv list or ["sh", "-c", S]) is exactly
+    `[VAR=val...] python[3[.N]] -m unittest NAME...` (at least one NAME, options from _UNITTEST_FLAGS, no `discover`) or
+    `[VAR=val...] python[3[.N]] -m pytest [FLAG...] PATH...` (at least one PATH, FLAGs as _PYTEST_FLAGS), with no shell syntax;
+    vars is [(name, value)], sh says whether it was sh -c, mod is "unittest" or "pytest" and opts the pytest flags. Else None."""
+    got = _tokens(cmd)
+    if got is None:
+        return None
+    vars_, toks, sh = got
+    if len(toks) < 4 or not _PYTHON.match(os.path.basename(toks[0])) or toks[1] != "-m" or toks[2] not in ("unittest", "pytest"):
+        return None
+    mod, rest = toks[2], toks[3:]
+    if any(_SHELL_SYNTAX.search(n) for n in rest):
+        return None
+    if mod == "unittest":
+        opts = [t for t in rest if t.startswith("-")]
+        names = [t for t in rest if not t.startswith("-")]
+        if not names or "discover" in names or any(o not in _UNITTEST_FLAGS for o in opts):
+            return None
+        return vars_, toks[0], names, sh, mod, opts
+    opts = [t for t in rest if t.startswith("-")]
+    names = [t for t in rest if not t.startswith("-")]
+    if not names or any(o.startswith("--cov") or (o not in _PYTEST_FLAGS and not _PYTEST_LONG.match(o)) for o in opts):
+        return None
+    return vars_, toks[0], names, sh, mod, opts
+
+def _rebuild(shape, names):
+    """SHAPE's command with only NAMES, in the same form (argv, or sh -c with the VAR=val prefix kept)."""
+    vars_, py, _, sh, mod, opts = shape
+    argv = [py, "-m", mod, *opts, *names]
+    if not sh:
+        return argv
+    return ["sh", "-c", " ".join([f"{k}={shlex.quote(v)}" for k, v in vars_] + [shlex.join(argv)])]
+
+def _coverage_map(shape, cmd):
+    """{tag: {real path: set(lines)}} from one traced run of SHAPE's NAMEs; None (after one stderr note) when the run failed, timed
+    out, or its Python has no sys.monitoring: the entries then run the whole CMD."""
+    vars_, py, names, _, mod, opts = shape
+    run, site = _cov_tools(mod)
+    out = tempfile.mkdtemp(prefix="cov-", dir=_private[0])
+    env = {k: v for k, v in _env().items() if k not in ("MUTATE_COV_DIR", "MUTATE_COV_MODULE", "MUTATE_COV_EACH")}
+    env.update(dict(vars_))
+    env["MUTATE_COV_EACH"] = "1" if _per_test[0] else "0"
+    env["PYTHONPATH"] = site + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    limit = 4 * _timeout[0] if _timeout[0] is not None else None
+    why = None
+    try:
+        proc = subprocess.Popen([py, run, out, *(opts if mod == "pytest" else ()), *names], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                start_new_session=True, env=env, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        why = e.strerror
+    else:
+        try:
+            text, _ = proc.communicate(timeout=limit)
+            if proc.returncode:
+                why = f"exit {proc.returncode}: " + (text.strip().splitlines() or [""])[-1][:200]
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            why = f"killed after {limit:g}s"
+    cov = {}
+    if why is None:
+        try:
+            for f in sorted(os.listdir(out), key=lambda f: (f != "parent.json", f)):     # the parent's tags first: they are in run order
+                with open(os.path.join(out, f)) as fh:
+                    got = json.load(fh)
+                if f == "parent.json":
+                    pairs = got.items()
+                elif "error" in got:
+                    why = f"a child Python could not be traced: {got['error']}"
+                    break
+                else:
+                    pairs = [(got["tag"], got["files"])]
+                for t, files in pairs:
+                    into = cov.setdefault(t, {})
+                    for path, lines in files.items():
+                        into.setdefault(path, set()).update(lines)
+            if why is None and not os.path.exists(os.path.join(out, "parent.json")):
+                why = "it wrote no map"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            why = f"its map did not read: {e}"
+    shutil.rmtree(out, True)
+    if why is not None:
+        sys.stderr.write(f"mutate: the coverage run of {_cmd_name(cmd)} failed ({why}); its entries run the whole CMD\n")
+        return None
+    return cov
+
+def _executable_lines(data, filename):
+    """The line numbers of FILE's original text that have code, from its compiled code objects; empty when it does not compile."""
+    try:
+        top = compile(data, filename, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError):
+        return set()
+    lines, todo = set(), [top]
+    while todo:
+        code = todo.pop()
+        lines.update(ln for _, _, ln in code.co_lines() if ln is not None)
+        todo.extend(c for c in code.co_consts if hasattr(c, "co_lines"))
+    return lines
+
+def _span(data, old_b, all_, line=None):
+    """The lines OLD covers: its first occurrence (the one starting on LINE when given), or every occurrence with all."""
+    at = data.find(old_b) if line is None else next(iter(_starts_on(data, old_b, line)), -1)
+    lines = set()
+    while at >= 0:
+        first = data.count(b"\n", 0, at) + 1
+        lines.update(range(first, data.count(b"\n", 0, at + len(old_b) - 1) + 2))
+        if not all_:
+            break
+        at = data.find(old_b, at + len(old_b))
+    return lines
+
+def _pytest_pick(args, tags):
+    """The pytest arguments that ran a line. A tag is a test file's real path, or `path::rest` for one test of it (rest is the part of
+    its node id after the file). Each test that ran the line is run alone, as `file::rest`, when the whole list fits _MAX_IDS and
+    _MAX_CHARS; else (and for a tag that is a bare file) the argument that holds it runs as written: a file or node id stays as written,
+    a directory becomes the tagged files under it."""
+    tags = list(dict.fromkeys(tags))
+    split = [(t, *t.partition("::")[::2]) for t in tags]       # (tag, file, rest)
+    each, whole = [], []
+    for a in args:
+        base, _, want = a.partition("::")
+        real = os.path.realpath(base)
+        if os.path.isdir(real):
+            for t, f, rest in (split if _per_test[0] else sorted(split)):
+                if f.startswith(real + os.sep):
+                    each.append(t)
+                    whole.append(f)
+            continue
+        hit = [(t, rest) for t, f, rest in split if f == real and (not want or not rest or rest == want or rest.startswith(want + "::") or rest.startswith(want + "["))]
+        if hit:
+            whole.append(a)
+            each.extend(f"{base}::{rest}" if rest else a for _, rest in hit)
+    each, whole = list(dict.fromkeys(each)), list(dict.fromkeys(whole))
+    if len(each) > _MAX_IDS or sum(len(e) + 1 for e in each) > _MAX_CHARS:
+        return whole
+    return each
+
+def _unittest_pick(names, tags):
+    """The unittest names that ran a line. Without --per-test, the NAMEs that hold a tagged module, in the command's order. With it, each
+    test (id) a NAME holds that ran it, in run order, within the same caps as pytest; a tag coarser than a NAME (a module that could not
+    be named test by test) gives the NAME instead; over the caps, the NAMEs as without it."""
+    held = lambda n, t: n == t or t.startswith(n + ".") or n.startswith(t + ".")
+    whole = [n for n in names if any(held(n, t) for t in tags)]
+    if not _per_test[0]:
+        return whole
+    each = []
+    for t in tags:
+        deeper = [n for n in names if n.startswith(t + ".")]
+        each += [e for e in (deeper or [t] if any(held(n, t) for n in names) else []) if e not in each]
+    each = [t for t in each if not any(u != t and t.startswith(u + ".") for u in each)]       # a module tag already runs its tests
+    if not each or len(each) > _MAX_IDS or sum(len(e) + 1 for e in each) > _MAX_CHARS:
+        return whole
+    return each
+
+
+def _select(m, data, shape, cov):
+    """Which of SHAPE's NAMEs entry M runs: None for the whole CMD (no executable line in OLD's span, a file the map never saw, or a
+    span line run outside any test), [] for NO-COVERAGE (an executable span line no test ran; the line is m's first such), or the
+    NAMEs whose module ran a span line, in the CMD's own order."""
+    span = sorted(_span(data, m.old.encode(), m.all, m.line) & _executable_lines(data, m.file))
+    if not span:
+        return None, None
+    real = os.path.realpath(m.file)
+    if not any(real in files for files in cov.values()):
+        return None, None
+    if any(ln in cov.get("*", {}).get(real, ()) for ln in span):
+        return None, None
+    tags = [t for t, files in cov.items() if t != "*" and any(ln in files.get(real, ()) for ln in span)]     # in run order
+    if not tags:
+        return [], span[0]
+    names = (_pytest_pick if shape[4] == "pytest" else _unittest_pick)(shape[2], tags)
+    return (names or None), None
+
+# ── jest and vitest ──────────────────────────────────────────
+# One coverage run per test file gives each source line the test files that ran it. A command that is not exactly
+# `[VAR=val...] [npx] jest|vitest [run] [FLAG...] TESTFILE...` runs whole, as does one whose coverage run fails.
+
+_JS_SOURCE = re.compile(r"\.(?:[cm]?[jt]s|[jt]sx)\Z")
+_JS_RUNNER = re.compile(r"(?:jest|vitest)\Z")
+# Flags that leave the set of tests alone. Any other (-t, --testPathPattern, --changedSince, --shard, --config, --project ...) could change
+# which tests exist or take a value that reads as a file, so such a command runs whole.
+_JS_FLAGS = {"--runInBand", "-i", "--ci", "--silent", "--no-cache", "--forceExit", "--verbose", "--run", "--passWithNoTests"}
+
+_VITEST_OTHER = {"watch", "dev", "related", "bench", "list", "typecheck", "init"}     # subcommands that are not a test run
+
+def _is_js(path):
+    return bool(_JS_SOURCE.search(path))
+
+def _js_shape(cmd):
+    """(vars, prefix, names, sh, runner, opts) when CMD is exactly `[VAR=val...] [npx] jest|vitest [run] [FLAG...] FILE...` (FLAGs as
+    _JS_FLAGS, at least one FILE, no shell syntax); prefix is the words up to and including the runner (and `run`). Else None."""
+    got = _tokens(cmd)
+    if got is None:
+        return None
+    vars_, toks, sh = got
+    at = 1 if toks and os.path.basename(toks[0]) == "npx" else 0
+    if len(toks) <= at + 1 or not _JS_RUNNER.match(os.path.basename(toks[at])):
+        return None
+    runner = os.path.basename(toks[at])
+    end = at + 1
+    if runner == "vitest" and toks[end] == "run":
+        end += 1
+    elif runner == "vitest" and toks[end] in _VITEST_OTHER:
+        return None
+    prefix, rest = toks[:end], toks[end:]
+    if any(_SHELL_SYNTAX.search(t) for t in rest):
+        return None
+    opts = [t for t in rest if t.startswith("-")]
+    names = [t for t in rest if not t.startswith("-")]
+    if not names or any(o not in _JS_FLAGS for o in opts):
+        return None
+    return vars_, prefix, names, sh, runner, opts
+
+def _js_argv(shape, extra, names):
+    _, prefix, _, _, runner, opts = shape
+    return [*prefix, *(["run"] if runner == "vitest" and "run" not in prefix else []), *opts, *extra, *names]
+
+def _js_rebuild(shape, names):
+    argv = _js_argv(shape, [], names)
+    if not shape[3]:
+        return argv
+    return ["sh", "-c", " ".join([f"{k}={shlex.quote(v)}" for k, v in shape[0]] + [shlex.join(argv)])]
+
+def _js_coverage_map(shape, cmd):
+    """{"exec": {real path: lines with a statement}, "hit": {real path: {test file: lines it ran}}} from one coverage run per test file
+    of SHAPE; None (after one stderr note) when a run failed, timed out or wrote no coverage-final.json: the entries then run the whole CMD."""
+    vars_, _, names, _, runner, _ = shape
+    env = _env()
+    env.update(dict(vars_))
+    limit = 4 * _timeout[0] if _timeout[0] is not None else None
+    cov = {"exec": {}, "hit": {}}
+    for name in names:
+        out = tempfile.mkdtemp(prefix="jscov-", dir=_private[0])
+        if runner == "jest":
+            extra = ["--coverage", f"--coverageDirectory={out}", "--coverageReporters=json"]
+        else:
+            extra = ["--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json", f"--coverage.reportsDirectory={out}"]
+        why = None
+        try:
+            proc = subprocess.Popen(_js_argv(shape, extra, [name]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                    start_new_session=True, env=env, stdin=subprocess.DEVNULL)
+        except OSError as e:
+            why = e.strerror
+        else:
+            try:
+                text, _ = proc.communicate(timeout=limit)
+                if proc.returncode:
+                    why = f"exit {proc.returncode} on {name}: " + (text.strip().splitlines() or [""])[-1][:200]
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
+                why = f"{name} killed after {limit:g}s"
+        if why is None:
+            try:
+                with open(os.path.join(out, "coverage-final.json")) as fh:
+                    got = json.load(fh)
+                for path, entry in got.items():
+                    real = os.path.realpath(path)
+                    ran = cov["hit"].setdefault(real, {}).setdefault(name, set())
+                    every = cov["exec"].setdefault(real, set())
+                    owner = {}      # line -> (statement size, hit): the innermost statement owns a line, so an `if` that ran does not make its unrun body ran
+                    for key, st in entry["statementMap"].items():
+                        a, b, hit = st["start"]["line"], st["end"]["line"], entry["s"][key] > 0
+                        for ln in range(a, b + 1):
+                            if ln not in owner or (b - a, not hit) < (owner[ln][0], not owner[ln][1]):
+                                owner[ln] = (b - a, hit)
+                    every.update(owner)
+                    for key, st in entry["statementMap"].items():
+                        if entry["s"][key] > 0:     # a statement that ran ran its first line, even where a smaller unrun one starts on it (`if (!x) return;`)
+                            ran.add(st["start"]["line"])
+                    ran.update(ln for ln, (_, hit) in owner.items() if hit)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                why = f"its coverage did not read on {name}: {e}"
+        shutil.rmtree(out, True)
+        if why is not None:
+            sys.stderr.write(f"mutate: the coverage run of {_cmd_name(cmd)} failed ({why}); its entries run the whole CMD\n")
+            return None
+    return cov
+
+def _js_select(m, data, shape, cov):
+    """As _select, for a jest or vitest shape: None (whole CMD) when OLD's span has no statement line or the file was never reported,
+    [] (NO-COVERAGE; the line is m's first such) when no test file ran a statement line of the span, else the test files that did."""
+    real = os.path.realpath(m.file)
+    every = cov["exec"].get(real)
+    if not every:
+        return None, None
+    span = sorted(_span(data, m.old.encode(), m.all, m.line) & every)
+    if not span:
+        return None, None
+    ran = cov["hit"].get(real, {})
+    names = [n for n in shape[2] if any(ln in ran.get(n, ()) for ln in span)]
+    if not names:
+        return [], span[0]
+    return names, None
+
+# ── verdict cache (MUTATE_VERDICT_CACHE=DIR) ─────────────────
+
+_CACHE_VERSION = "1"       # bump when what a stored verdict means changes
+_TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+_TEST_NAME = re.compile(r"\Atest_|_test\.|\.test\.|\.spec\.")
+_TEST_CONFIG = re.compile(r"\A(?:conftest\.py|pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml|package\.json|(?:jest|vitest|vite)\.config\.\w+)\Z")
+
+def _is_test_path(rel):
+    """Does the git-relative path REL name a test file: under a test directory, named test_*, *_test.*, *.test.* or *.spec.*, or the
+    configuration a runner reads (conftest.py, pytest.ini, tox.ini, setup.cfg, pyproject.toml, package.json, jest/vitest/vite config)."""
+    parts = rel.split("/")
+    return any(p in _TEST_DIRS for p in parts[:-1]) or bool(_TEST_NAME.search(parts[-1])) or bool(_TEST_CONFIG.match(parts[-1]))
+
+def _test_tree_digest():
+    """(the tree's top, one hash of every test file in this git working tree: tracked, or untracked and not ignored, path and content).
+    None outside a git tree or when git fails, which turns the cache off: without the tree there is nothing to say a test changed."""
+    top = _git(["rev-parse", "--show-toplevel"])
+    if top.returncode:
+        return None
+    top = os.fsdecode(top.stdout.strip())
+    listed = _git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=top)
+    if listed.returncode:
+        return None
+    digest = hashlib.sha256()
+    for rel in sorted(set(os.fsdecode(listed.stdout).split("\0")) - {""}):
+        if not _is_test_path(rel) or "__pycache__" in rel.split("/") or rel.endswith(".pyc"):
+            continue        # a compiled copy of a test is what a run leaves behind, not a test
+        try:
+            with open(os.path.join(top, rel), "rb") as fh:
+                body = fh.read()
+        except OSError:
+            continue        # listed but gone: a deleted file is part of the tree's state by its absence
+        digest.update(rel.encode() + b"\0" + hashlib.sha256(body).digest())
+    return top, digest.hexdigest()
+
+class _VerdictCache:
+    """CAUGHT and SURVIVED verdicts kept in DIR, one small file per mutation, named by a hash of: this cache's version, the mutated
+    file's bytes, OLD, NEW, all, the line, the command and every test file in the tree. Anything else (a source file other than the
+    mutated one, the environment) is not in the key: that is why the cache is off unless asked for."""
+    def __init__(self, directory, top, tests):
+        self.dir, self.top, self.tests = directory, top, tests
+        self.write_survivors = os.environ.get("MUTBOX_WORKER", "0") == "0"    # see put()
+
+    def key(self, m, data, cmd):
+        where = os.path.relpath(os.path.realpath(m.file), os.path.realpath(self.top))      # the same in every --isolate copy
+        text = json.dumps([_CACHE_VERSION, where, hashlib.sha256(data).hexdigest(), m.old, m.new, bool(m.all), m.line, list(cmd), self.tests])
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def get(self, key):
+        try:
+            with open(os.path.join(self.dir, key + ".json")) as fh:
+                got = json.load(fh)
+            if got["kind"] in ("CAUGHT", "SURVIVED") and isinstance(got["exit"], int) and not isinstance(got["exit"], bool):
+                return got["kind"], got["exit"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def put(self, key, kind, code):
+        """A --shards worker (MUTBOX_WORKER other than 0) stores no SURVIVED: a worker disturbed by the others can read one that the
+        serial re-check, which is worker 0, would catch, and that re-check must run, not read the worker's verdict back."""
+        if kind == "SURVIVED" and not self.write_survivors:
+            return
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            tmp = os.path.join(self.dir, f".{key}.{os.getpid()}.tmp")
+            with open(tmp, "w") as fh:
+                json.dump({"kind": kind, "exit": code}, fh)
+            os.replace(tmp, os.path.join(self.dir, key + ".json"))
+        except OSError:
+            pass            # a cache that cannot be written is a cache that does not help, never a failed run
+
+def _open_cache():
+    """The verdict cache MUTATE_VERDICT_CACHE names, or None when it is unset or the tree's tests cannot be hashed."""
+    directory = os.environ.get("MUTATE_VERDICT_CACHE")
+    if not directory:
+        return None
+    tree = _test_tree_digest()
+    return _VerdictCache(directory, *tree) if tree else None
+
+def _is_jsshape(shape):
+    return shape[4] in ("jest", "vitest")
+
+def _fits(shape, path, data):
+    """Is the source at PATH one SHAPE's runner runs: JavaScript or TypeScript for jest and vitest, Python for the others."""
+    return _is_js(path) if _is_jsshape(shape) else _is_python(path, data)
+
+def batch(spec, cmd, remap=None):
+    try:
+        items = load_batch(spec)
+    except ValueError as e:
+        sys.stderr.write(f"mutate: {e}\n"); return 2
+    originals = [m.file for m in items]     # the report names the real files, not the --isolate copy's
+    if remap:
+        for m in items:
+            m.file = remap(m.file)
+    missing = [i for i, m in enumerate(items, 1) if m.cmd is None and not cmd]
+    if missing:
+        sys.stderr.write(f"mutate: {spec}: entry {', '.join(map(str, missing))} has no cmd and there is no `-- CMD`; nothing was run\n")
+        return 2
+    cmds = [m.cmd or cmd for m in items]
+    places = [_place(m.file) for m in items]   # before any CMD runs: a link a baseline or a mutation's CMD makes is never written through
+    distinct = list(dict.fromkeys(tuple(c) for c in cmds))
+    per_entry = any(m.cmd for m in items)   # name the command in a baseline error only when entries brought their own
+    batch_limit = _timeout[0]
+    for c in distinct:   # every command the batch will use must pass on the unchanged files first
+        # under the smallest limit any of its entries carries: a baseline slower than that would make every catch a timeout
+        own = [m.timeout for m, mc in zip(items, cmds) if tuple(mc) == c and m.timeout is not None]
+        _timeout[0] = min(own) if own else batch_limit
+        try:
+            base, err = _baseline(list(c), _cmd_name(list(c)) if per_entry else "")
+        finally:
+            _timeout[0] = batch_limit
+        if err:
+            if _tail(base):
+                print(_tail(base))
+            sys.stderr.write(err + "\n"); return _baseline_exit(base)
+    # One traced run per unittest-shaped command a Python entry uses: each such entry then runs only the test modules that ran its lines
+    maps, sources = {}, {}
+    for m, c in zip(items, cmds):
+        try:
+            with open(m.file, "rb") as fh:
+                sources[id(m)] = fh.read()
+        except (OSError, ValueError):
+            continue          # apply_and_run says why it cannot be mutated
+        shape = None if _no_cov[0] else (_cmd_shape(c) or _js_shape(c))
+        if shape is None or tuple(c) in maps or not _fits(shape, m.file, sources[id(m)]):
+            continue
+        own = [e.timeout for e, ec in zip(items, cmds) if ec == c and e.timeout is not None]
+        _timeout[0] = min(own) if own else batch_limit
+        try:
+            maps[tuple(c)] = (shape, (_js_coverage_map if _is_jsshape(shape) else _coverage_map)(shape, c))
+        finally:
+            _timeout[0] = batch_limit
+    caught = survived = not_run = 0
+    verdicts = []
+    cache = _open_cache()
+    for i, (m, c) in enumerate(zip(items, cmds), 1):
+        label = f"{i}/{len(items)}"
+        what = f"{m.tag()[1:]}{m.where()}: {m.old!r} -> {m.new!r}"
+        shape, cov = maps.get(tuple(c), (None, None))
+        if cov is not None and id(m) in sources and _fits(shape, m.file, sources[id(m)]):
+            names, line = (_js_select if _is_jsshape(shape) else _select)(m, sources[id(m)], shape, cov)
+            if names == []:
+                survived += 1
+                verdicts.append(("NO-COVERAGE", "no test module executed the changed line"))
+                print(f"{label} NO-COVERAGE {what} (no test module executed line {line}; not run)")
+                continue
+            if names:
+                c = (_js_rebuild if _is_jsshape(shape) else _rebuild)(shape, names)
+        key = cache.key(m, sources[id(m)], c) if cache and id(m) in sources else None
+        hit = cache.get(key) if key else None
+        if hit:
+            if hit[0] == "CAUGHT":
+                caught += 1
+                verdicts.append(("CAUGHT", ""))
+                print(f"{label} CAUGHT {what} (exit {hit[1]}; cached)")
+            else:
+                survived += 1
+                verdicts.append(("SURVIVED", ""))
+                print(f"{label} SURVIVED {what} (cached)")
+            continue
+        _timeout[0] = m.timeout if m.timeout is not None else batch_limit
+        try:
+            kind, out = apply_and_run(m.file, m.old, m.new, m.all, c, places[i - 1], m.line)
+        finally:
+            _timeout[0] = batch_limit
+        if kind == "norestore":
+            sys.stderr.write(out + "\n"); return 3
+        if kind == "usage" or out.returncode in CANNOT_RUN:
+            not_run += 1
+            reason = out if kind == "usage" else f"CMD could not run (exit {out.returncode})"
+            verdicts.append(("NOT-RUN", reason.removeprefix("mutate: ")))
+            print(f"{label} NOT-RUN {what} ({reason.removeprefix('mutate: ')})")
+        elif out.returncode:
+            again = None
+            if out.returncode != TIMED_OUT:      # a timeout catch has its own serial re-check under --shards; a hang is not worth running twice
+                _timeout[0] = m.timeout if m.timeout is not None else batch_limit
+                try:
+                    again = _run(c)              # the file is back: does the unchanged tree fail too?
+                finally:
+                    _timeout[0] = batch_limit
+            if again is not None and again.returncode:
+                not_run += 1
+                note = f"exit {out.returncode}; the unchanged tree also failed on a rerun (exit {again.returncode}): a flaky test or an environment problem, not a catch"
+                verdicts.append(("FLAKY", note))
+                print(f"{label} FLAKY {what} ({note})")
+                continue
+            caught += 1
+            verdicts.append(("CAUGHT", ""))
+            print(f"{label} CAUGHT {what} (exit {out.returncode})")
+            if key and out.returncode != TIMED_OUT:     # a kill by the timeout says the suite hung, not that it noticed
+                cache.put(key, "CAUGHT", out.returncode)
+        else:
+            survived += 1
+            verdicts.append(("SURVIVED", ""))
+            print(f"{label} SURVIVED {what}")
+            if key:
+                cache.put(key, "SURVIVED", 0)
+    print(f"{caught} caught, {survived} survived, {not_run} not run")
+    for m, was in zip(items, originals):
+        m.file = was
+    write_report(items, verdicts)
+    return 2 if not_run else 1 if survived else 0
+
+def _git(args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL)
+
+def _gitlock(top):
+    """An exclusive lock for creating and removing the throwaway copies of this repo. Parallel --isolate
+    runs raced on the shared .git/worktrees: a name taken twice, and one run's `worktree prune` removing
+    the copy another was still making ("failed to read .../commondir"). Use as `with`."""
+    common = os.fsdecode(_git(["rev-parse", "--git-common-dir"], cwd=top).stdout.strip())
+    fh = open(os.path.join(os.path.realpath(os.path.join(top, common)), "mutate-isolate.lock"), "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+def _commit_of_tree(top):
+    """The commit `git stash create` would make, built by hand: HEAD's tree plus the edits to tracked files (in
+    some worktrees `git stash create` exits 1, saying nothing). A throwaway copy of the index takes `add -u`, so the real
+    index is untouched. None when any step fails."""
+    index = os.environ.get("GIT_INDEX_FILE") or os.fsdecode(_git(["rev-parse", "--path-format=absolute", "--git-path", "index"], cwd=top).stdout.strip())
+    with tempfile.TemporaryDirectory(prefix="mutate-index-") as d:
+        copy = os.path.join(d, "index")
+        try:
+            shutil.copyfile(os.path.join(top, index), copy)
+        except OSError:
+            return None
+        env = {**os.environ, "GIT_INDEX_FILE": copy}
+        def run(*args):
+            r = subprocess.run(["git", *args], cwd=top, capture_output=True, stdin=subprocess.DEVNULL, env=env)
+            return os.fsdecode(r.stdout.strip()) if r.returncode == 0 else None
+        if run("add", "-u") is None:
+            return None
+        tree = run("write-tree")
+        return run("commit-tree", tree, "-p", "HEAD", "-m", "mutate --isolate snapshot") if tree else None
+
+def _unmerged(top):
+    """Paths with git conflict entries (an unfinished merge) in this tree."""
+    r = _git(["diff", "--name-only", "-z", "--diff-filter=U"], cwd=top)
+    return sorted(set(os.fsdecode(r.stdout).split("\0")) - {""}) if r.returncode == 0 else []
+
+def _stash_why(top):
+    """Why `git stash create` cannot save this tree, in words a person can act on, or "" when neither known cause
+    holds: unmerged paths from a conflicted merge, or intent-to-add entries (`git add -N`)."""
+    def names(args):
+        r = _git(args, cwd=top)
+        return sorted(set(os.fsdecode(r.stdout).split("\0")) - {""}) if r.returncode == 0 else []
+    unmerged = _unmerged(top)
+    ita = [p for p in names(["diff", "--name-only", "-z", "--diff-filter=A"]) if p not in unmerged]
+    def listed(paths):
+        return ", ".join(paths[:5]) + (f" (+{len(paths) - 5} more)" if len(paths) > 5 else "")
+    why = []
+    if unmerged:
+        why.append("unmerged paths (a conflicted merge; the copy keeps the conflict markers): " + listed(unmerged))
+    if ita:
+        why.append("intent-to-add entries (git add -N): " + listed(ita))
+    return "; ".join(why)
+
+def _snapshot(top):
+    """(rev, error): the commit to copy, a commit of the tree's staged and unstaged edits (HEAD when there are
+    none). A sharded run takes it once and hands the same rev to every worker (MUTATE_ISOLATE_REV). `git stash
+    create` can fail when another git command holds the index (it did, with 5 runs at once, and the old code
+    then quietly copied HEAD: a run of the committed tree, not the edited one), so it runs under the lock and a
+    failure stops the run."""
+    inherited = os.environ.pop("MUTATE_ISOLATE_REV", "")   # popped: CMD must not pass it to a mutate of its own
+    if inherited:
+        return inherited, None
+    with _gitlock(top):
+        snap = _git(["stash", "create"], cwd=top)    # the stash list is untouched
+    if snap.returncode:
+        why = _stash_why(top)
+
+        def say(after=""):       # the line claims a hand snapshot only once one was made
+            if why:
+                sys.stderr.write(f"mutate: git stash create failed on {why}{after}\n")
+        if _git(["rev-parse", "--verify", "-q", "HEAD"], cwd=top).returncode:
+            say()
+            return "HEAD", None      # no commit yet: nothing to snapshot, and making the copy says so
+        with _gitlock(top):
+            rev = _commit_of_tree(top)
+        if rev:
+            say("; snapshotted the tree by hand")
+            return rev, None
+        say()
+        return None, os.fsdecode(snap.stderr).strip()[:200] or f"git stash create exited {snap.returncode}"
+    return os.fsdecode(snap.stdout.strip()) or "HEAD", None
+
+def _outside_node_modules(top):
+    """The node_modules entries of the tree (root or nested, untracked or ignored) that are symbolic links
+    resolving outside it, as "REL -> TARGET" lines. A worktree whose node_modules links to the main checkout runs that
+    checkout's installed libraries, often releases behind the lockfile here, so its verdicts say nothing about this
+    tree. A link that stays in the tree (web/node_modules -> ../node_modules) is fine."""
+    top_real = os.path.realpath(top).rstrip("/") + "/"
+    found = []
+    for args in (["--others", "--exclude-standard", "--directory"],
+                 ["--others", "--ignored", "--exclude-standard", "--directory"]):
+        for rel in filter(None, _git(["ls-files", "-z", *args], cwd=top).stdout.split(b"\0")):
+            rel = os.fsdecode(rel).rstrip("/")
+            path = os.path.join(top, rel)
+            if os.path.basename(rel) != "node_modules" or not os.path.islink(path):
+                continue
+            if not (os.path.realpath(path) + "/").startswith(top_real):
+                line = f"{rel} -> {os.readlink(path)}"
+                if line not in found:
+                    found.append(line)
+    return found
+
+def _refuse_outside_node_modules(top):
+    """Print the refusal and return 2 when _outside_node_modules finds a link, else None."""
+    links = _outside_node_modules(top)
+    if not links:
+        return None
+    sys.stderr.write("mutate: --isolate refuses a node_modules that is a symbolic link out of the working tree: "
+                     + "; ".join(links) + ". The suite would run that checkout's installed libraries, not the ones this "
+                     "tree's lockfile names; give the tree its own install (`npm ci` or your package manager's equivalent); nothing was run\n")
+    return 2
+
+def _refuse_unmerged(top):
+    """Print the refusal and return 2 when the tree has unmerged paths (an unfinished merge) and --allow-conflicts
+    was not given, else None. `git stash create` fails on such a tree, and the hand snapshot that stands in
+    for it keeps the conflict markers in the copy, so the suite would judge files that are not code and the run's
+    verdicts would be about a tree the batch was not asked about. --allow-conflicts says snapshot the tree as it
+    stands, conflict markers and all."""
+    if _allow_conflicts[0]:
+        return None
+    paths = _unmerged(top)
+    if not paths:
+        return None
+    shown = ", ".join(paths[:5]) + (f" (+{len(paths) - 5} more)" if len(paths) > 5 else "")
+    sys.stderr.write("mutate: --isolate refuses a tree with unmerged paths (a conflicted merge): " + shown
+                     + ". The copy would hold the conflict markers, so the verdicts would not be about working code; pass "
+                       "--allow-conflicts to snapshot the tree as it stands, conflict markers and all; nothing was run\n")
+    return 2
+
+def _left_out(top, rel):
+    """Is REL (untracked or ignored) an env file the --isolate copy does without? A directory never is: `.env/` is
+    often a virtualenv the suite runs from."""
+    name = os.path.basename(rel.rstrip("/"))
+    if _link_env[0] or not (name in (".env", ".envrc") or name.startswith(".env.") or name.endswith(".env")):
+        return False
+    return not os.path.isdir(os.path.join(top, rel))
+
+@contextlib.contextmanager
+def throwaway_copy(top, rev):
+    """A detached copy of the tree at REV, with the untracked files copied in and the ignored entries linked.
+    Yields (copy, None), or (None, why) when git cannot make it; the copy is removed on the way out."""
+    tmp = tempfile.mkdtemp(prefix="mutate-isolate-")
+    copy = os.path.join(tmp, "tree")
+    links = []
+    try:
+        with _gitlock(top):
+            add = _git(["worktree", "add", "-q", "--detach", copy, rev], cwd=top)
+        if add.returncode:
+            yield None, os.fsdecode(add.stderr).strip()[:200]
+            return
+        untracked = _git(["ls-files", "-z", "--others", "--exclude-standard"], cwd=top).stdout.split(b"\0")
+        for rel in filter(None, untracked):
+            rel = os.fsdecode(rel)
+            if _left_out(top, rel):
+                continue
+            dst = os.path.join(copy, rel.rstrip("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if rel.endswith("/"):    # an untracked nested repo comes as one "dir/" entry
+                shutil.copytree(os.path.join(top, rel), dst, symlinks=True)
+            else:
+                shutil.copy2(os.path.join(top, rel), dst, follow_symlinks=False)
+        ignored = _git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], cwd=top).stdout.split(b"\0")
+        for rel in filter(None, ignored):
+            rel = os.fsdecode(rel)
+            whole, rel = not rel.endswith("/"), rel.rstrip("/")
+            dst = os.path.join(copy, rel)
+            # git also lists a folder that is not ignored itself but holds only ignored files, then lists those files:
+            # link them one by one, not the folder, or its env files come with it
+            if not whole and _git(["check-ignore", "-q", "--", rel], cwd=top).returncode != 0:
+                os.makedirs(dst, exist_ok=True)
+                continue
+            if os.path.lexists(dst) or _left_out(top, rel):
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.symlink(os.path.join(top, rel), dst)
+            links.append(dst)
+        yield copy, None
+    finally:
+        for l in links:          # unlink the links first, so removing the copy can never reach into the real tree
+            try:
+                os.unlink(l)
+            except OSError:
+                pass
+        with _gitlock(top):
+            _git(["worktree", "remove", "--force", copy], cwd=top)
+            _git(["worktree", "prune"], cwd=top)
+        shutil.rmtree(tmp, True)
+
+RULES = {   # verdict -> (SARIF rule id, level, what the rule says); CAUGHT is not reported
+    "SURVIVED": ("bugbait/survived", "warning", "The tests passed with this change in: nothing checks this behaviour."),
+    "NO-COVERAGE": ("bugbait/no-coverage", "warning", "No test ran the changed line, so the change was not run and nothing checks it."),
+    "UNRESOLVED": ("bugbait/unresolved", "warning", "The change was only ever caught by the timeout, so the suite never said it noticed."),
+    "FLAKY": ("bugbait/flaky", "error", "The tests failed with this change in, and failed again on the unchanged tree: a flaky test or an environment problem, so no catch is known."),
+    "NOT-RUN": ("bugbait/not-run", "error", "The change could not be tried (file, text or command problem); nothing is known about it."),
+}
+
+def _uri(path):
+    """PATH relative to the directory mutate started in when it is under it, else a file:// URI."""
+    here = _cwd0[0] or os.getcwd()     # getcwd is already a real path
+    p = os.path.realpath(os.path.join(here, path))   # so a file named through a symlink to the tree is still in it
+    if p.startswith(here.rstrip("/") + "/"):
+        return os.path.relpath(p, here).replace(os.sep, "/")
+    return "file://" + p
+
+def _start_line(m):
+    """The line mutate changes: the entry's own, else where OLD first starts in FILE as it is now; None when unknown."""
+    if m.line is not None:
+        return m.line
+    try:
+        with open(os.path.join(_cwd0[0] or os.getcwd(), m.file), "rb") as fh:
+            return _first_line(fh.read(), m.old.encode("utf-8"))
+    except (OSError, ValueError):
+        return None
+
+def _ordinal(m):
+    """Which occurrence of OLD in FILE the entry changes, counted from 0, as text for the fingerprint: the entry's
+    "line" picks one, else it is the first. Not the line number, so the alert stays the same when lines above it move."""
+    if m.line is None:
+        return "0"
+    try:
+        with open(os.path.join(_cwd0[0] or os.getcwd(), m.file), "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return "line %d" % m.line
+    old_b = m.old.encode("utf-8")
+    hits = _starts_on(data, old_b, m.line) if old_b else []
+    if not hits:
+        return "line %d" % m.line
+    n, at = 0, data.find(old_b)
+    while 0 <= at < hits[0]:
+        n, at = n + 1, data.find(old_b, at + 1)
+    return str(n)
+
+def write_report(items, verdicts):
+    """--report: the SARIF 2.1.0 file for ITEMS (Entry objects with the real FILE) and their (verdict, detail) pairs. One result per
+    mutant nothing caught; a caught one is not listed. Written whole or not at all."""
+    if not _report[0]:
+        return
+    results = []
+    for m, (kind, detail) in zip(items, verdicts):
+        if kind not in RULES:
+            continue
+        rule, level, _ = RULES[kind]
+        uri = _uri(m.file)
+        clip = lambda s: s if len(s) <= 200 else s[:200] + "..."
+        text = f"Mutant not caught ({kind}): {clip(m.old)!r} -> {clip(m.new)!r}" + (f"; {detail}" if detail else "")
+        phys = {"artifactLocation": {"uri": uri}}
+        line = _start_line(m)
+        if line:
+            phys["region"] = {"startLine": line}
+        label = " ".join(str(x) for x in (m.id, m.label) if x is not None and x != "")
+        props = {"mutant": {"old": m.old, "new": m.new}, "verdict": kind}
+        if label:
+            props["label"] = label
+        results.append({
+            "ruleId": rule, "level": level, "message": {"text": text}, "locations": [{"physicalLocation": phys}],
+            "partialFingerprints": {"bugbait/v1": hashlib.sha256("\0".join((uri, _ordinal(m), m.old, m.new)).encode("utf-8", "replace")).hexdigest()},
+            "properties": props})
+    kinds = [k for k, _ in verdicts]
+    summary = {"caught": kinds.count("CAUGHT"), "survived": kinds.count("SURVIVED") + kinds.count("NO-COVERAGE"), "notRun": kinds.count("NOT-RUN") + kinds.count("FLAKY")}
+    if kinds.count("UNRESOLVED"):
+        summary["unresolved"] = kinds.count("UNRESOLVED")
+    doc = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{
+        "tool": {"driver": {"name": "bugbait", "informationUri": "https://github.com/matthewdbaldwin/bugbait",
+                            "rules": [{"id": r, "shortDescription": {"text": what}, "defaultConfiguration": {"level": lvl}}
+                                      for r, lvl, what in RULES.values()]}},
+        "results": results, "properties": summary}]}
+    tmp = f"{_report[0]}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=1)
+            fh.write("\n")
+        os.replace(tmp, _report[0])
+    except OSError as e:
+        sys.stderr.write(f"mutate: --report: could not write {_report[0]}: {e}\n")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+def isolated_batch(spec, cmd):
+    """--isolate: run the batch in a throwaway copy of the working tree, then remove the copy."""
+    here = os.getcwd()
+    top = _git(["rev-parse", "--show-toplevel"])
+    if top.returncode:
+        sys.stderr.write("mutate: --isolate needs a git working tree here (it copies it); nothing was run\n"); return 2
+    top = os.fsdecode(top.stdout.strip())
+    refused = _refuse_outside_node_modules(top)
+    if refused:
+        return refused
+    if not os.environ.get("MUTATE_ISOLATE_REV"):   # a shard worker takes the parent's snapshot and judges the tree there, not here
+        refused = _refuse_unmerged(top)
+        if refused:
+            return refused
+    spec = os.path.abspath(spec)
+    rev, why = _snapshot(top)
+    if why:
+        sys.stderr.write(f"mutate: --isolate could not snapshot the tree: {why}; nothing was run\n"); return 2
+    with throwaway_copy(top, rev) as (copy, why):
+        if why:
+            sys.stderr.write(f"mutate: --isolate could not make the copy: {why}; nothing was run\n")
+            return 2
+        top_slash = top.rstrip("/") + "/"
+        def remap(f):    # git gives the resolved top; FILE may reach the tree through a link (a symlinked home directory, say)
+            r = os.path.realpath(f) if os.path.isabs(f) else f
+            return os.path.join(copy, r[len(top_slash):]) if os.path.isabs(f) and r.startswith(top_slash) else f
+        try:
+            os.chdir(os.path.join(copy, os.path.relpath(here, top)))
+            return batch(spec, cmd, remap)
+        finally:
+            os.chdir(here)
+
+_VERDICT = re.compile(r"(\d+)/\d+ (CAUGHT|SURVIVED|NOT-RUN|FLAKY|UNRESOLVED|NO-COVERAGE) (.*)\Z", re.S)
+_SUMMARY = re.compile(r"\d+ caught, \d+ survived, \d+ not run\Z")
+
+def _in_own_copy(top, file_):
+    """Does each --isolate copy hold its own FILE? True for a file in the tree that is tracked or untracked (both are copied
+    into the copy). False for one outside the tree, or reached through a link out of it, for one in an ignored directory,
+    which the copy links to the real tree, and for one reached through a link with an ABSOLUTE target, which the copy
+    keeps pointing at the real tree: in each case workers would mutate that one file in place, all at once. A link with a
+    relative target that stays in the tree is fine: the copy keeps it relative, so it points into the copy."""
+    try:
+        real = os.path.realpath(file_)       # relative to the current directory, which is where the batch runs
+    except ValueError:                       # a NUL in the name: it cannot be mutated at all, and says so itself
+        return True
+    root = os.path.realpath(top).rstrip("/") + "/"
+    if not real.startswith(root):
+        return False
+    lexical = os.path.abspath(file_)
+    if not lexical.startswith(root):         # the tree is reached through a link that lies outside it
+        return False
+    here = root.rstrip("/")
+    for part in lexical[len(root):].split("/"):
+        here = os.path.join(here, part)
+        if os.path.islink(here) and os.path.isabs(os.readlink(here)):
+            return False
+    ignored = _git(["check-ignore", "-q", "--", real[len(root):]], cwd=top)
+    return ignored.returncode == 1           # 0 = ignored, anything else (128: git failed) is not a yes
+
+def _worker(k, slice_file, cmd, workdir, rev, number=None):
+    """Start one `mutate --isolate --batch SLICE` worker with its own TMPDIR and worker number (K, or NUMBER for the
+    re-check, which runs alone and so takes 0: a suite that adds the number to a port needs a whole number)."""
+    wd = os.path.join(workdir, f"w{k}")
+    os.makedirs(os.path.join(wd, "tmp"))
+    argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.realpath(__file__), "--isolate"]   # a worker runs as isolated as this one (mutbox's -I)
+    if _timeout[0] is not None:
+        argv += ["--timeout", repr(_timeout[0])]
+    if _no_cov[0]:
+        argv += ["--no-coverage-map"]
+    if _per_test[0]:
+        argv += ["--per-test"]
+    if _link_env[0]:
+        argv += ["--link-env"]
+    argv += ["--batch", slice_file] + (["--", *cmd] if cmd else [])
+    env = {**os.environ, "MUTBOX_WORKER": str(k if number is None else number), "TMPDIR": os.path.join(wd, "tmp"), "MUTATE_ISOLATE_REV": rev}
+    outf, errf = open(os.path.join(wd, "out"), "w+"), open(os.path.join(wd, "err"), "w+")
+    proc = subprocess.Popen(argv, cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env)
+    _children.append(proc)
+    return proc, outf, errf
+
+def _finish(worker):
+    """Wait for a worker: (exit code, stdout, stderr)."""
+    proc, outf, errf = worker
+    rc = proc.wait()
+    texts = []
+    for f in (outf, errf):
+        f.seek(0)
+        texts.append(f.read())
+        f.close()
+    return rc, texts[0], texts[1]
+
+def _verdicts(out):
+    """The worker's verdict lines as [(kind, rest)] in its own order, or None when it never reached its summary."""
+    lines = out.splitlines()
+    if not lines or not _SUMMARY.match(lines[-1]):
+        return None
+    return [(m.group(2), m.group(3)) for m in map(_VERDICT.match, lines[:-1]) if m]
+
+def free_cores():
+    """Cores the shards may use: MUTATE_FREE_CORES when set (tests, or a box with a fixed share), else the cpus less the
+    1-minute load, at least 1. Read where the work runs, so a mutbox run uses the box's cores."""
+    try:
+        return max(1, int(os.environ["MUTATE_FREE_CORES"]))
+    except (KeyError, ValueError):
+        pass
+    try:
+        return max(1, (os.cpu_count() or 1) - math.ceil(os.getloadavg()[0]))
+    except OSError:
+        return os.cpu_count() or 1
+
+def _refuse_unshardable(top, items):
+    """2 (after saying why) when an entry's file cannot be edited in each worker's own copy, else None."""
+    for i, m in enumerate(items, 1):
+        if not _in_own_copy(top, m.file):
+            sys.stderr.write(f"mutate: --shards cannot take entry {i} ({m.file}): it is outside the working tree, ignored by git, or a "
+                             f"symbolic link with an absolute target, where every worker's copy would edit the same file at once; run it without --shards; nothing was run\n")
+            return 2
+    return None
+
+def sharded_batch(spec, cmd, n):
+    """--shards N: the isolated batch, run by N workers at once, printed as the serial run prints it."""
+    try:
+        items = load_batch(spec)
+    except ValueError as e:
+        sys.stderr.write(f"mutate: {e}\n"); return 2
+    missing = [i for i, m in enumerate(items, 1) if m.cmd is None and not cmd]
+    if missing:
+        sys.stderr.write(f"mutate: {spec}: entry {', '.join(map(str, missing))} has no cmd and there is no `-- CMD`; nothing was run\n")
+        return 2
+    with open(spec) as fh:
+        raw = json.load(fh)
+    total, n = len(raw), min(n, len(raw))
+    free, lowered = free_cores(), False
+    if n > free:      # more workers than idle cores slow every run and time out mutations that are not hung
+        sys.stderr.write(f"mutate: --shards {n} lowered to {free} (free cores: {free})\n")
+        n, lowered = free, True
+    top = _git(["rev-parse", "--show-toplevel"])
+    if top.returncode:
+        sys.stderr.write("mutate: --isolate needs a git working tree here (it copies it); nothing was run\n"); return 2
+    top = os.fsdecode(top.stdout.strip())
+    if n == 1:           # one worker is the serial run; a second one for a survivor would only repeat it
+        # an entry --shards refuses must not run because a busy box lowered n to 1; a batch that was one worker anyway (one entry,
+        # or --shards 1) is the serial run it always was and keeps its old behaviour
+        refused = _refuse_unshardable(top, items) if lowered else None
+        return refused or isolated_batch(spec, cmd)
+    refused = _refuse_outside_node_modules(top)
+    if refused:
+        return refused
+    refused = _refuse_unmerged(top)     # once, here: the workers inherit the rev and never look at this tree
+    if refused:
+        return refused
+    rev, why = _snapshot(top)
+    if why:
+        sys.stderr.write(f"mutate: --isolate could not snapshot the tree: {why}; nothing was run\n"); return 2
+    refused = _refuse_unshardable(top, items)
+    if refused:
+        return refused
+    workdir = tempfile.mkdtemp(prefix="mutate-shards-")
+    try:
+        workers = []
+        for k in range(n):
+            slice_file = os.path.join(workdir, f"slice{k}.json")
+            with open(slice_file, "w") as fh:
+                json.dump(raw[k::n], fh)
+            workers.append(_worker(k, slice_file, cmd, workdir, rev))
+        done = [_finish(w) for w in workers]
+        for k, (rc, out, err) in enumerate(done):
+            if rc == 3:
+                sys.stderr.write(err or out); return 3
+        results, refused, refused_rc = {}, [], []
+        for k, (rc, out, err) in enumerate(done):
+            got = _verdicts(out)
+            if got is None:
+                why = "\n".join(x for x in (_tail(subprocess.CompletedProcess([], 0, out)), err.strip()) if x)   # CMD's last lines, then mutate's reason
+                refused.append(f"mutate: shard {k} of {n} refused:\n" + (why or f"exit {rc}")); refused_rc.append(rc)
+                continue
+            if len(got) != len(raw[k::n]):     # a verdict line that did not parse would drop an entry from the report
+                refused.append(f"mutate: shard {k} of {n} gave {len(got)} verdict lines for {len(raw[k::n])} entries"); refused_rc.append(rc)
+                continue
+            for pos, (kind, rest) in enumerate(got):
+                results[k + pos * n + 1] = (kind, rest)
+        if refused:
+            sys.stderr.write("\n".join(refused) + "\n")
+            return BASELINE_TIMEOUT if all(rc == BASELINE_TIMEOUT for rc in refused_rc) else 2
+        # Run again, alone and in turn, before anyone is shown them: a SURVIVED (a worker disturbed by another can
+        # pass a mutant it should fail) and a CAUGHT by --timeout (N suites at once run slower than one).
+        again_ids = sorted(i for i, (kind, rest) in results.items()
+                           if kind == "SURVIVED" or kind == "CAUGHT" and rest.endswith(f"(exit {TIMED_OUT})"))
+        if again_ids:
+            again = os.path.join(workdir, "again.json")
+            with open(again, "w") as fh:
+                json.dump([raw[i - 1] for i in again_ids], fh)
+            rc, out, err = _finish(_worker("again", again, cmd, workdir, rev, number=0))
+            got = _verdicts(out)
+            if rc == 3:
+                sys.stderr.write(err or out); return 3
+            if got and len(got) == len(again_ids):
+                for i, (kind, rest) in zip(again_ids, got):
+                    was = results[i][0]
+                    if was == "SURVIVED" and kind == "CAUGHT":
+                        results[i] = ("CAUGHT", rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
+                    elif was == "CAUGHT" and kind == "SURVIVED":
+                        results[i] = ("SURVIVED", rest + " (serial re-check: the timeout did not repeat alone)")
+                    elif was == "CAUGHT" and kind == "CAUGHT":   # only a timeout catch is re-run as CAUGHT (again_ids)
+                        if rest.endswith(f"(exit {TIMED_OUT})"):
+                            # timed out in its shard and timed out alone: the suite never said the change was noticed
+                            results[i] = ("UNRESOLVED", results[i][1][:-1] + "; the timeout repeated alone)")
+                        else:
+                            # killed in its shard (N suites at once), failed on its own: the suite noticed it
+                            results[i] = ("CAUGHT", rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
+            else:
+                why = "\n".join(x for x in (_tail(subprocess.CompletedProcess([], 0, out)), err.strip()) if x) or f"exit {rc}"
+                sys.stderr.write(f"mutate: the serial re-check of {len(again_ids)} mutation{'' if len(again_ids) == 1 else 's'} could not run; "
+                                 f"they are shown as the shards found them:\n{why}\n")
+        counts = {"CAUGHT": 0, "SURVIVED": 0, "NOT-RUN": 0, "FLAKY": 0, "UNRESOLVED": 0, "NO-COVERAGE": 0}
+        for i in sorted(results):
+            kind, rest = results[i]
+            counts[kind] += 1
+            print(f"{i}/{total} {kind} {rest}")
+        survived = counts["SURVIVED"] + counts["NO-COVERAGE"]     # a line no test runs is a survivor that was not run
+        print(f"{counts['CAUGHT']} caught, {survived} survived, {counts['NOT-RUN'] + counts['FLAKY']} not run"
+              + (f", {counts['UNRESOLVED']} unresolved" if counts["UNRESOLVED"] else ""))
+        write_report(items, [results[i] for i in sorted(results)])
+        return 2 if counts["NOT-RUN"] or counts["FLAKY"] or counts["UNRESOLVED"] else 1 if survived else 0
+    finally:
+        for c in _children:
+            try:
+                c.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                c.kill()
+        _children.clear()
+        shutil.rmtree(workdir, True)
+
+# ── compiled-output check for TypeScript and JavaScript (--check) ──
+
+_JS_LOADER = {".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx", ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "jsx"}
+_TS_SCRIPT = (
+    "const fs = require('fs'); const [tsPath, file] = process.argv.slice(1);\n"
+    "const ts = require(tsPath);\n"
+    "const out = ts.transpileModule(fs.readFileSync(0, 'utf8'), {fileName: file, reportDiagnostics: true, compilerOptions: "
+    "{target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.Preserve, removeComments: true, allowJs: true}});\n"
+    "const bad = (out.diagnostics || []).map(d => typeof d.messageText === 'string' ? d.messageText : d.messageText.messageText);\n"
+    "if (bad.length) { process.stderr.write(bad[0] + '\\n'); process.exit(1); }\n"
+    "process.stdout.write(out.outputText);\n")
+
+def _js_tool(path):
+    """("esbuild", binary) or ("typescript", typescript.js) from the nearest node_modules at or above PATH that has one, climbing no
+    higher than the project root: the first directory with a .git, else the first with a package.json, else the file's own directory.
+    A tool further up would be some other project's, maybe another version that prints the same code differently. None when there is none."""
+    here = os.path.dirname(os.path.realpath(path))
+    chain = [here]
+    while os.path.dirname(chain[-1]) != chain[-1]:
+        chain.append(os.path.dirname(chain[-1]))
+    stop = next((i for i, d in enumerate(chain) if os.path.exists(os.path.join(d, ".git"))), None)
+    if stop is None:
+        stop = next((i for i, d in enumerate(chain) if os.path.isfile(os.path.join(d, "package.json"))), 0)
+    for d in chain[:stop + 1]:
+        for kind, rel in (("esbuild", "node_modules/.bin/esbuild"), ("typescript", "node_modules/typescript/lib/typescript.js")):
+            found = os.path.join(d, rel)
+            if os.path.isfile(found) and (kind == "typescript" or os.access(found, os.X_OK)):
+                return kind, found
+    return None
+
+def _js_transpile(tool, path, source):
+    """(output, None, False) on success; (None, the tool's first complaint, False) when it rejects SOURCE; (None, why, True) when the tool
+    itself failed (timeout, cannot start, a signal, any exit but 1 with a message), which says nothing about SOURCE."""
+    kind, found = tool
+    loader = _JS_LOADER.get(os.path.splitext(path)[1].lower())
+    if kind == "esbuild":
+        argv = [found, f"--loader={loader}", "--legal-comments=none", "--log-level=error"]
+    else:
+        argv = ["node", "-e", _TS_SCRIPT, found, path]
+    try:
+        r = subprocess.run(argv, input=source, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e), True
+    if r.returncode:
+        err = os.fsdecode(r.stderr).strip().splitlines()
+        return None, (err[0][:160] if err else f"exit {r.returncode}"), not (r.returncode == 1 and err)     # esbuild and the script reject source with exit 1 and a message; any other end (a signal, 126, 134) is the tool's
+    return r.stdout, None, False
+
+def _same_program(before, after):
+    """True when two Python sources parse to the same syntax tree (ast.dump: no positions, comments or layout)."""
+    try:
+        return ast.dump(ast.parse(before)) == ast.dump(ast.parse(after))
+    except (SyntaxError, ValueError):
+        return False
+
+def _from_package(name, flag):
+    """bugbait/NAME.py: beside bin/ in a checkout, beside mutate on a worker box, in site-packages once installed. Loaded only for FLAG."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    sys.path[:0] = [here, os.path.dirname(here)]     # named here because `python3 -I` (mutbox) leaves the script's directory out
+    try:
+        return importlib.import_module("bugbait." + name)
+    except ImportError as e:
+        raise ModuleNotFoundError(f"{flag} needs the bugbait package (installed beside bin/ in a checkout, or in site-packages): {e}")
+
+def check(spec, limits=False, cmd=None, judge=None):
+    """--check: for each entry, does OLD occur exactly once in FILE (at least once with all)? Runs and changes nothing.
+    With LIMITS, an entry the batch's shape refuses (limit_problems; CMD is only judged, never run) is BAD too.
+    With JUDGE (bugbait.judge, url, model, timeout), each entry the rules above pass gets one more advisory line from a model;
+    it never changes a verdict, the summary or the exit code."""
+    try:
+        items = load_batch(spec)
+    except ValueError as e:
+        sys.stderr.write(f"mutate: {e}\n"); return 2
+    problems = _from_package("limits", "--limits").limit_problems(items, cmd) if limits else {}
+    bad = 0
+    js_cache = {}         # file -> its original's transpiled output
+    silent = 0            # consecutive --judge asks that got no answer at all
+    for i, m in enumerate(items, 1):
+        label = f"{i}/{len(items)}"
+        what = f"{m.tag()[1:]}{m.where()}: {m.old!r}"
+        try:
+            with open(m.file, "rb") as fh:
+                data = fh.read()
+            n = data.count(m.old.encode())
+        except OSError as e:
+            bad += 1; print(f"{label} BAD {what} ({e.strerror})"); continue
+        except (ValueError, UnicodeEncodeError) as e:   # NUL in the name, or OLD not encodable as UTF-8
+            bad += 1; print(f"{label} BAD {what} ({e})"); continue
+        at = None
+        if m.line is not None:
+            hits = _starts_on(data, m.old.encode(), m.line)
+            if len(hits) != 1:
+                bad += 1; print(f"{label} BAD {what} (starts {len(hits)} times on line {m.line})"); continue
+            n, at = 1, hits[0]
+        if n == 1 or (n > 1 and m.all):
+            if _is_python(m.file, data):   # a mutant that does not even compile would be "caught" by any suite
+                changed = _changed(data, m.old.encode(), m.new.encode(), at)
+                try:
+                    compile(changed, m.file, "exec")
+                except (SyntaxError, ValueError) as e:
+                    bad += 1; print(f"{label} BAD {what} (the change does not parse: {getattr(e, 'msg', e)})"); continue
+                if _same_program(data, changed):   # and one that changes nothing the interpreter sees can only survive
+                    bad += 1; print(f"{label} BAD {what} (the change leaves the program the same: only comments, spacing, line breaks "
+                                    "or brackets differ; a mutant must change what the code does)"); continue
+            if os.path.splitext(m.file)[1].lower() in _JS_LOADER:
+                if m.file not in js_cache:
+                    tool = _js_tool(m.file)
+                    js_cache[m.file] = (tool, _js_transpile(tool, m.file, data)[0] if tool else None)
+                tool, before = js_cache[m.file]
+                if before is not None:      # no tool, or an original that does not transpile, gets no verdict
+                    after, why, broken = _js_transpile(tool, m.file, _changed(data, m.old.encode(), m.new.encode(), at))
+                    if after is None and broken:
+                        pass                # the tool failed, not the mutant: no verdict
+                    elif after is None:
+                        bad += 1; print(f"{label} BAD {what} (the change does not parse: {why})"); continue
+                    elif after == before:
+                        bad += 1; print(f"{label} BAD {what} (the change leaves the compiled output the same: only comments, spacing, line breaks "
+                                        "or types differ; a mutant must change what the code does)"); continue
+            if i in problems:
+                bad += 1; print(f"{label} BAD {what} ({problems[i]})"); continue
+            print(f"{label} OK {what}" + (f" ({n} times, all)" if n > 1 else ""))
+            if judge is not None:
+                mod, url, model, secs = judge
+                if silent >= 2:       # two asks in a row never got an answer: the rest are not asked, so a dead endpoint costs two timeouts
+                    print(mod.unavailable("skipped: endpoint not answering")); continue
+                start = at if at is not None else data.find(m.old.encode())
+                ctx = mod.context_around(data.decode("utf-8", "replace"), len(data[:start].decode("utf-8", "replace")))
+                try:
+                    verdict, why = mod.ask(url, model, mod.project_path(m.file), m.old, m.new, ctx, secs)
+                    silent = 0
+                    print(mod.advisory(model, verdict, why))
+                except mod.JudgeError as e:
+                    silent = silent + 1 if e.transport else 0     # an HTTP error or an odd reply is still an answer
+                    print(mod.unavailable(str(e)))
+        else:
+            bad += 1
+            print(f"{label} BAD {what} (occurs {n} times)")
+    print(f"{len(items) - bad} ok, {bad} bad")
+    return 2 if bad else 0
+
+def main(argv):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
+    if not argv:
+        sys.stderr.write(__doc__); return 2
+    if argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__); return 0
+    cut = argv.index("--") if "--" in argv else len(argv)
+    head, cmd = argv[:cut], argv[cut + 1:]
+    # Flags come before `--` in any order: --timeout SECS, --batch FILE.json, --check FILE.json, -a/--all,
+    # --assertion-only.
+    # What is left is FILE OLD NEW.
+    batch_file = check_file = shards = report = None
+    all_ = assertion_only = isolate = limits = no_cov = judge = per_test = False
+    while head:
+        if head[0] in ("--timeout", "--batch", "--check", "--shards", "--report"):
+            if len(head) < 2:
+                sys.stderr.write(f"mutate: {head[0]} wants a value\n"); return 2
+            if head[0] == "--report":
+                report = head[1]
+            elif head[0] == "--batch":
+                batch_file = head[1]
+            elif head[0] == "--check":
+                check_file = head[1]
+            elif head[0] == "--shards":
+                try:
+                    shards = int(head[1])
+                    if shards < 1:
+                        raise ValueError
+                except ValueError:
+                    sys.stderr.write("mutate: --shards wants a whole number of at least 1\n"); return 2
+            else:
+                try:
+                    _timeout[0] = float(head[1])
+                    if _timeout[0] <= 0:
+                        raise ValueError
+                except ValueError:
+                    sys.stderr.write("mutate: --timeout wants a positive number of seconds\n"); return 2
+            head = head[2:]
+        elif head[0] in ("-a", "--all"):
+            all_, head = True, head[1:]
+        elif head[0] == "--assertion-only":
+            assertion_only, head = True, head[1:]
+        elif head[0] == "--isolate":
+            isolate, head = True, head[1:]
+        elif head[0] == "--allow-conflicts":
+            _allow_conflicts[0], head = True, head[1:]
+        elif head[0] == "--link-env":
+            _link_env[0], head = True, head[1:]
+        elif head[0] == "--limits":
+            limits, head = True, head[1:]
+        elif head[0] == "--judge":
+            judge, head = True, head[1:]
+        elif head[0] == "--no-coverage-map":
+            no_cov = _no_cov[0] = True
+            head = head[1:]
+        elif head[0] == "--per-test":
+            per_test = _per_test[0] = True
+            head = head[1:]
+        else:
+            break
+    judge_cfg = None
+    if judge:
+        if check_file is None or batch_file is not None or head:
+            sys.stderr.write("mutate: --judge works with --check FILE.json only (it adds an advisory model line to each entry --check passes)\n"); return 2
+        try:
+            mod = _from_package("judge", "--judge")
+            judge_cfg = (mod, *mod.config(), mod.timeout_from())
+        except (ValueError, ImportError) as e:      # bugbait.judge.ConfigError, or the package is missing
+            sys.stderr.write(f"mutate: {e}\n"); return 2
+    if assertion_only and (check_file is not None or batch_file is not None):
+        sys.stderr.write("mutate: --assertion-only works on a single mutation (FILE OLD NEW -- CMD), not with --batch or --check\n"); return 2
+    if shards is not None and not (isolate and batch_file is not None and check_file is None):
+        sys.stderr.write("mutate: --shards works with --isolate --batch FILE.json only (each worker needs its own copy of the tree)\n"); return 2
+    if isolate and batch_file is None:
+        sys.stderr.write("mutate: --isolate works with --batch FILE.json only\n"); return 2
+    if _allow_conflicts[0] and not isolate:
+        sys.stderr.write("mutate: --allow-conflicts answers --isolate's refusal of a tree with unmerged paths, so it works with --isolate --batch FILE.json only\n"); return 2
+    if _link_env[0] and not isolate:
+        sys.stderr.write("mutate: --link-env works with --isolate --batch FILE.json only\n"); return 2
+    if limits and check_file is None and batch_file is None:
+        sys.stderr.write("mutate: --limits works with --check FILE.json or --batch FILE.json only\n"); return 2
+    if limits:      # before --report removes an old file and before any CMD: without the package nothing is touched
+        try:
+            rules = _from_package("limits", "--limits")
+        except ImportError as e:
+            sys.stderr.write(f"mutate: {e}\n"); return 2
+    if report is not None and (batch_file is None or check_file is not None):
+        sys.stderr.write("mutate: --report works with --batch FILE.json only\n"); return 2
+    if report is not None:      # nothing runs if the file cannot be written; a report left by an earlier run is never mistaken for this one's
+        _cwd0[0] = os.getcwd()
+        _report[0] = os.path.abspath(report)
+        try:
+            probe = f"{_report[0]}.tmp{os.getpid()}"
+            open(probe, "w").close()
+            os.remove(probe)
+            if os.path.lexists(_report[0]):
+                os.remove(_report[0])
+        except OSError as e:
+            sys.stderr.write(f"mutate: --report: cannot write {report}: {e}; nothing was run\n"); return 2
+    if no_cov and batch_file is None:
+        sys.stderr.write("mutate: --no-coverage-map works with --batch FILE.json only\n"); return 2
+    if per_test and batch_file is None:
+        sys.stderr.write("mutate: --per-test works with --batch FILE.json only\n"); return 2
+    if check_file is not None:
+        if batch_file is not None or head or (cmd and not limits):
+            sys.stderr.write("mutate: --check FILE.json runs nothing: it takes no --batch, FILE OLD NEW or `-- CMD` "
+                             "(with --limits, a `-- CMD` is judged for its shape and never run)\n"); return 2
+        return check(check_file, limits, cmd or None, judge_cfg)
+    if batch_file is not None:
+        if head:
+            sys.stderr.write(f"mutate: --batch FILE.json takes no FILE OLD NEW (got {len(head)} more argument(s) before `--`)\n"); return 2
+        if limits:     # judged here, before any snapshot, copy or baseline; the workers are never given --limits
+            try:
+                problems = rules.limit_problems(load_batch(batch_file), cmd or None)
+            except ValueError as e:
+                sys.stderr.write(f"mutate: {e}\n"); return 2
+            if problems:
+                sys.stderr.write("mutate: --limits refuses the batch: " + "; ".join(f"entry {i}: {why}" for i, why in sorted(problems.items()))
+                                 + "; nothing was run\n")
+                return 2
+        if isolate and shards and shards > 1:
+            return sharded_batch(batch_file, cmd, shards)
+        return isolated_batch(batch_file, cmd) if isolate else batch(batch_file, cmd)
+    if not cmd:
+        sys.stderr.write(__doc__); return 2
+    if len(head) != 3:
+        sys.stderr.write(f"mutate: wanted FILE OLD NEW before `--` (or --batch FILE.json), got {len(head)} argument(s); run mutate with no arguments for the manual\n"); return 2
+    return single(*head, all_, cmd, assertion_only)
+
+def run(argv):
+    """main() with a net: any crash that is not a verdict exits 2 (nothing was tested), never as a bare traceback (exit 1 = SURVIVED)."""
+    try:
+        return main(argv)
+    except Exception as e:
+        sys.stderr.write(f"mutate: crashed ({type(e).__name__}: {e}); nothing was tested\n")
+        return 2
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

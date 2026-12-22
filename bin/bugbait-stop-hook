@@ -1,0 +1,1164 @@
+#!/usr/bin/env python3
+"""bugbait-stop-hook: a Claude Code Stop hook that mutation-tests the source files the agent just changed.
+
+Opt-in: nothing runs until you add it to a Claude Code settings file (docs/claude-code-hook.md has the snippet). When
+the agent is about to end its turn, this hook has `mutation-generate` write mutants of the changed lines of each Python
+source file (*.py, or no suffix and a `#!...python` first line), runs them with `mutate-job` against that file's own
+test module, and, if any survive, hands them back to
+the agent as the reason it should keep going. Every other outcome lets the turn end, with at most a one-line note.
+
+stdin: the hook's JSON (cwd, session_id, stop_hook_active).
+stdout: nothing, or one JSON line: {"decision": "block", "reason": TEXT} (survivors) or {"systemMessage": NOTE}.
+Exit 0 always. The hook never blocks twice in a row (stop_hook_active), never runs inside itself (BUGBAIT_HOOK_ACTIVE),
+and any failure of its own ends in "allow".
+
+The generator is rule based and local: with no model set nothing is sent anywhere. With one set (BUGBAIT_ASK_CMD, or
+BUGBAIT_MODEL_URL and BUGBAIT_MODEL), each file's diff, in parts of up to 20000 characters when it is longer than that
+(a BUGBAIT_HOOK_MAX_DIFF you set is a cap instead: a longer diff is not sent), also goes to `mutation-propose`, after the generator's mutants have run; the model's mutants that the generator did not already make
+are run too. A model that fails or is too slow costs only its own mutants.
+
+First, a canary mutant that breaks the file on import is run against its test module: if the tests still pass, they do
+not run the copy of the file, and the file is skipped with a note. When the canary step ends any other way than "caught",
+the file was not checked: later turns repeat the note, without running it again, until the file, its test module or a
+setting changes.
+
+Environment (all optional):
+  BUGBAIT_HOOK_BUDGET       seconds for the whole hook (default 300, at least 20; set the settings.json hook timeout above it)
+  BUGBAIT_HOOK_MAX_FILES    changed files tested per turn, most recently written first (default 3)
+  BUGBAIT_HOOK_MAX_MUTANTS  mutants per file from the generator, and as many again from a model (default 8)
+  BUGBAIT_HOOK_GENERATE     0 turns the generator off, leaving only the model's mutants
+  BUGBAIT_HOOK_MAX_DIFF     set, the most characters of one file's diff sent to the model: a longer diff is not sent.
+                            Unset, a diff over 20000 characters is sent in parts, at most one for each mutant a model may
+                            add. One request carries at most 60000
+  BUGBAIT_HOOK_MODEL_TIMEOUT seconds to wait for the model per file (default 60)
+  BUGBAIT_HOOK_BASE         what "changed" is measured against (default HEAD)
+  BUGBAIT_HOOK_TEST_CMD     the test command for every file, run from the repo root; {test} becomes the file's test module
+                            (default: python3 -B -m unittest discover -f on the module found by name, else by what it
+                            imports; python3 -B -m pytest -q -x when the module's tests are ones only pytest runs.
+                            Both stop at the first failing test; yours is run as written: unittest has -f, pytest -x)
+  BUGBAIT_HOOK_BIN          the directory holding mutation-generate, mutation-propose and mutate-job (default: beside this script)
+Mutants run in a temporary copy of the tree and never on a mutation box.
+Record: one counts-only line per run in <git common dir>/bugbait-hook/log.jsonl; the files already dealt with, by hash, in
+state.json beside it. The "were caught" note, given only when there is nothing else to report, speaks only of the files
+checked in that turn.
+"""
+import ast
+import functools
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))   # a checkout: the repo root, for bugbait/
+from bugbait import limits  # noqa: E402
+GUARD = "BUGBAIT_HOOK_ACTIVE"
+TEST_DIRS = {"tests", "test", "__tests__"}
+KEEP_SESSIONS = 20
+MAX_LOG = 1_000_000
+BUDGET_FLOOR = 20
+CANARY = 'raise RuntimeError("bugbait canary")\n'
+MODEL_DIFF_LIMIT = 60000      # mutation-propose sends no more of a diff than this
+NO_TESTS_EXIT = "(exit 5)"    # unittest (3.12) and pytest both exit 5 when they ran no test
+# outcomes not remembered in state.json: nothing was tried, or nothing is known, so the next turn tries again
+NOT_REMEMBERED = {"budget", "lock-busy", "result-unreadable", "not-restored", "tool-missing"}
+# a change to any of these checks a file again; they are stored only as part of a hash
+SETTINGS = ("BUGBAIT_ASK_CMD", "BUGBAIT_MODEL_URL", "BUGBAIT_MODEL", "BUGBAIT_API_KEY", "BUGBAIT_HOOK_MAX_DIFF",
+            "BUGBAIT_HOOK_MODEL_TIMEOUT", "BUGBAIT_HOOK_MAX_MUTANTS", "BUGBAIT_HOOK_BUDGET",
+            "BUGBAIT_HOOK_GENERATE")
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def env_int(name, default, low=1):
+    try:
+        v = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return v if v >= low else default
+
+
+class Stop(Exception):
+    """Ends the run with an outcome: (code, note). The turn is allowed to end."""
+
+    def __init__(self, code, note=""):
+        super().__init__(code)
+        self.code, self.note = code, note
+
+
+def git(root, *args, check=True, timeout=30, exact=False):
+    """EXACT: stdout with its line endings and bytes as git wrote them (not UTF-8 comes back as surrogates)."""
+    try:
+        p = subprocess.run(["git", "-C", root, *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
+        p.stderr = p.stderr.decode("utf-8", "replace")
+        p.stdout = (p.stdout.decode("utf-8", "surrogateescape") if exact
+                    else p.stdout.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n"))
+    except (OSError, subprocess.TimeoutExpired):
+        raise Stop("git-unavailable", "git is not available here")
+    if check and p.returncode != 0:
+        raise Stop("git-failed", "git failed: " + (p.stderr.strip().splitlines() or ["?"])[0][:100])
+    return p
+
+
+def is_test_path(path):
+    parts = path.split("/")
+    name = parts[-1]
+    return (name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+            or bool(TEST_DIRS & set(parts[:-1])))
+
+
+@functools.lru_cache(maxsize=None)
+def ls_files(root, *flags):
+    """The names `git ls-files` prints, asked once per run."""
+    return frozenset(git(root, "ls-files", *flags, "-z").stdout.split("\0"))
+
+
+UNTRACKED = ("--others", "--exclude-standard")
+
+
+def resolves(root, rev):
+    return git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}", check=False).returncode == 0
+
+
+def renamed_from(root, base):
+    """{new name: name at BASE} for the files git sees as renamed since BASE."""
+    fields = git(root, "diff", "--name-status", "-M", "--diff-filter=R", "--no-ext-diff", "-z", base, "--").stdout.split("\0")
+    return {new: old for _, old, new in zip(fields[::3], fields[1::3], fields[2::3])}
+
+
+def is_python(path):
+    """*.py, or a script with no suffix whose first line is `#!` and names python."""
+    name = os.path.basename(path)
+    if "." in name:
+        return name.endswith(".py")
+    try:
+        with open(path, "rb") as fh:
+            first = fh.readline(200)
+    except OSError:
+        return False
+    return first.startswith(b"#!") and b"python" in first
+
+
+def changed_files(root, base):
+    """Changed (or new, untracked) source files, most recently written first, and whether BASE is a commit.
+
+    A base that does not resolve stops the run: taking every file as changed would send unchanged source to the model.
+    The one exception is the default HEAD in a repository with no commit yet, where every file is new."""
+    has_base = resolves(root, base)
+    if not has_base and (base != "HEAD" or git(root, "rev-list", "-n1", "--all", check=False).stdout.strip()):
+        raise Stop("bad-base", "BUGBAIT_HOOK_BASE %s does not resolve to a commit; nothing tested or sent" % short(base, 60))
+    names = set()
+    if has_base:
+        names |= set(git(root, "diff", "--name-only", "--diff-filter=ACMR", "--no-ext-diff", "-z", base, "--").stdout.split("\0"))
+    else:
+        names |= ls_files(root)
+    names |= ls_files(root, *UNTRACKED)
+    out, links = [], []
+    for n in sorted(names):
+        path = os.path.join(root, n)          # an empty file (a new __init__.py, say) has nothing to mutate
+        if not (not is_test_path(n) and os.path.isfile(path) and os.path.getsize(path) and is_python(path)):
+            continue
+        # a link, or a file under a linked directory: the copy of the tree can keep it pointing at the real file
+        (links if os.path.realpath(path) != path else out).append(n)
+    out.sort(key=lambda n: (-os.path.getmtime(os.path.join(root, n)), n))
+    return out, links, has_base
+
+
+# the prefixes are spelled out: mutation-generate reads the paths, whatever diff.noprefix and the like say
+PLAIN = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/")
+
+
+def file_diff(root, path, base, has_base, old=None):
+    """The diff of PATH since BASE. OLD, the name it had there, leaves only the lines changed since the rename."""
+    if old:
+        return git(root, "--literal-pathspecs", "diff", *PLAIN, "-M", base, "--", old, path, exact=True).stdout
+    if has_base and git(root, "cat-file", "-e", "%s:%s" % (base, path), check=False).returncode == 0:
+        return git(root, "--literal-pathspecs", "diff", *PLAIN, base, "--", path, exact=True).stdout
+    p = git(root, "diff", *PLAIN, "--no-index", "--", "/dev/null", path, check=False, exact=True)   # 1: "differs"
+    return p.stdout
+
+
+def find_test_module(root, source):
+    """The test module for SOURCE, nearest to it first: one with its name (test_STEM.py or STEM_test.py, `-` read as
+    `_`), else one that imports it, else one that imports a package which leads to it, else, for a script, which cannot
+    be imported, one that names the file in a string. Only the canary shows that the module found runs the file."""
+    script = not source.endswith(".py")
+    stem = os.path.basename(source)
+    stem = (stem if script else stem[:-3]).replace("-", "_")
+    want = {"test_%s.py" % stem, "%s_test.py" % stem}
+    files = ls_files(root) | ls_files(root, *UNTRACKED)
+    tests = sorted(f for f in files if (os.path.basename(f).startswith("test_") or f.endswith("_test.py"))
+                   and f.endswith(".py") and os.path.isfile(os.path.join(root, f)))
+    found = [(0, f) for f in tests if os.path.basename(f) in want]
+    if not found:
+        rank = named_by if script else imported_by
+        found = [(r, f) for f in tests for r in [rank(root, source, f, files)] if r is not None]
+    if not found:
+        return None
+    return min(found, key=lambda x: (x[0], stem.strip("_") not in os.path.basename(x[1]), nearness(source, x[1])))[1]
+
+
+def parsed(root, path):
+    """PATH's syntax tree, or None when it cannot be read or parsed. Nothing in it is run."""
+    try:
+        with open(os.path.join(root, path), "rb") as fh:
+            return ast.parse(fh.read())
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def imports(root, path):
+    """[(level, dotted name)] for every module PATH may import; `from a import b` gives both a and a.b."""
+    out = []
+    tree = parsed(root, path)
+    for node in ast.walk(tree) if tree else ():
+        if isinstance(node, ast.Import):
+            out += [(0, a.name) for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            out.append((node.level, base))
+            out += [(node.level, (base + "." if base else "") + a.name) for a in node.names]
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=None)
+def strings(root, path):
+    """Every string constant in PATH."""
+    tree = parsed(root, path)
+    return frozenset(n.value for n in (ast.walk(tree) if tree else ())
+                     if isinstance(n, ast.Constant) and isinstance(n.value, str))
+
+
+def relative(root, test):
+    """Does TEST import from the package it is in?"""
+    return any(level for level, _ in imports(root, test))
+
+
+def module_name(top, path):
+    """The dotted name PATH is imported by from the directory TOP."""
+    name = os.path.relpath(path, top or ".")[:-3].replace(os.sep, ".")
+    return name[:-len(".__init__")] if name.endswith(".__init__") else name
+
+
+def imported_by(root, source, test, files):
+    """1 when TEST imports SOURCE, 2 when it imports a package of SOURCE's whose own imports lead there, else None."""
+    top = import_paths(root, source)[0]
+    top = "" if top == "." else top
+    names = {name for level, name in imports(root, test) if not level}
+    if relative(root, test):                      # and what the test package itself imports, `from . import x`
+        init = os.path.join(os.path.dirname(test), "__init__.py")
+        names |= {name for level, name in imports(root, init) if not level}
+    names -= set(getattr(sys, "stdlib_module_names", ()))   # `import logging` is no sign of a logging.py of this tree
+    if names & {module_name(top, source), module_name("", source)}:
+        return 1
+    package = os.path.dirname(source)
+    while package and package != top and package + "/__init__.py" in files:
+        if module_name(top, package + "/__init__.py") in names and leads_to(root, top, package, source, files):
+            return 2
+        package = os.path.dirname(package)
+    return None
+
+
+def leads_to(root, top, package, source, files):
+    """Does importing PACKAGE, a directory, import SOURCE, going by the imports of the files inside it?"""
+    todo, done = [package + "/__init__.py"], set()
+    while todo:
+        path = todo.pop()
+        if path == source:
+            return True
+        if path in done:
+            continue
+        done.add(path)
+        for level, name in imports(root, path):
+            base = top
+            if level:
+                base = os.path.dirname(path)
+                for _ in range(level - 1):
+                    base = os.path.dirname(base)
+            stem = os.path.join(base, *name.split(".")) if name else base
+            todo += [f for f in (stem + ".py", os.path.join(stem, "__init__.py"))
+                     if f in files and f.startswith(package + "/")]
+    return False
+
+
+def named_by(root, source, test, files):
+    """1 when TEST holds a string that is SOURCE's file name, or a path ending in its directory and name: how a test
+    loads or runs a script."""
+    name, parent = os.path.basename(source), os.path.basename(os.path.dirname(source))
+    path = parent + "/" + name if parent else name
+    for value in strings(root, test):
+        value = re.sub(r"^(\.\.?/)+", "", value)
+        if value in (name, path) or parent and value.endswith("/" + path):
+            return 1
+    return None
+
+
+def nearness(source, test):
+    """Sort key: a test module sharing more leading directories with SOURCE wins, then the one fewer steps from there."""
+    here, there = os.path.dirname(source).split("/"), os.path.dirname(test).split("/")
+    common = 0
+    while common < min(len(here), len(there)) and here[common] == there[common] and here[common]:
+        common += 1
+    return (there != here, -common, len(there) - common, test)
+
+
+def import_paths(root, source):
+    """What goes on PYTHONPATH, relative to the tree: the directory SOURCE's package is imported from, and the root."""
+    own = os.path.dirname(source)
+    top = own
+    while top and os.path.isfile(os.path.join(root, top, "__init__.py")):
+        top = os.path.dirname(top)
+    paths = []
+    for p in (top or ".", own if top == own and own else ".", "."):
+        if p not in paths:
+            paths.append(p)
+    return paths
+
+
+def based(node):
+    """Does the class NODE have a base other than object?"""
+    return any(not (isinstance(b, ast.Name) and b.id == "object") for b in node.bases)
+
+
+def pytest_tests(root, test):
+    """(has TEST tests that unittest does not see, has it classes unittest may run). Unittest sees no test function at
+    module level and no class without a base other than object."""
+    tree = parsed(root, test)
+    body = tree.body if tree else []
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    unseen = any(isinstance(n, functions) and n.name.startswith("test_")
+                 or isinstance(n, ast.ClassDef) and n.name.startswith("Test") and not based(n) for n in body)
+    return unseen, any(isinstance(n, ast.ClassDef) and based(n) for n in body)
+
+
+@functools.lru_cache(maxsize=None)
+def has_pytest(root, pythonpath):
+    """Can the python3 the test command would use find pytest? A lookup only: pytest itself is not imported."""
+    look = "import importlib.util, sys; sys.exit(importlib.util.find_spec('pytest') is None)"
+    try:
+        p = subprocess.run(["python3", "-B", "-c", look], cwd=root, env=dict(os.environ, PYTHONPATH=pythonpath),
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0
+
+
+def test_command(root, source, test):
+    """The command that runs TEST, or "" when only pytest can and it is not there."""
+    template = os.environ.get("BUGBAIT_HOOK_TEST_CMD")
+    if template:
+        return template.replace("{test}", shlex.quote(test))
+    pythonpath = ":".join(import_paths(root, source))
+    unseen, classes = pytest_tests(root, test)
+    if unseen:
+        if has_pytest(root, pythonpath):
+            return "PYTHONPATH=%s python3 -B -m pytest -q -x %s" % (shlex.quote(pythonpath), shlex.quote(test))
+        if not classes:
+            return ""
+    start = os.path.dirname(test) or "."
+    top = start
+    while relative(root, test) and top != "." and os.path.isfile(os.path.join(root, top, "__init__.py")):
+        top = os.path.dirname(top) or "."         # relative imports need the module loaded as part of its package
+    return "PYTHONPATH=%s python3 -B -m unittest discover -f -s %s -p %s%s" % (
+        shlex.quote(pythonpath), shlex.quote(start), shlex.quote(os.path.basename(test)),
+        "" if top == start else " -t " + shlex.quote(top))
+
+
+def digest(root, *paths):
+    h = hashlib.sha256()
+    for p in paths:
+        with open(os.path.join(root, p), "rb") as fh:
+            h.update(fh.read())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+class Store:
+    """Counts-only log and the hashes of what was already checked, under the git common dir (never in the tree)."""
+
+    def __init__(self, root):
+        d = git(root, "rev-parse", "--git-common-dir", check=False).stdout.strip()
+        self.dir = os.path.join(os.path.realpath(os.path.join(root, d)), "bugbait-hook") if d else None
+        self.state_path = self.dir and os.path.join(self.dir, "state.json")
+        self.log_path = self.dir and os.path.join(self.dir, "log.jsonl")
+
+    def load(self, session):
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError, TypeError):
+            data = None
+        if not isinstance(data, dict):
+            return {}, {}
+        seen = data.get(session)
+        return data, dict(seen) if isinstance(seen, dict) else {}
+
+    def save(self, data, session, seen):
+        try:
+            data.pop(session, None)
+            data[session] = seen                                  # newest session last
+            for k in list(data)[:-KEEP_SESSIONS]:
+                del data[k]
+            os.makedirs(self.dir, exist_ok=True)
+            tmp = self.state_path + ".%d.tmp" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, self.state_path)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def log(self, row):
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > MAX_LOG:
+                os.replace(self.log_path, self.log_path + ".old")
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
+
+MISSING = object()   # run_tool: the program is not there
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    proc.communicate()
+
+
+def run_tool(argv, cwd, timeout, env):
+    """Run ARGV in its own process group, so that a timeout or a stop takes what it started (the model command) too."""
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                text=True, errors="replace", env=env, start_new_session=True)
+    except OSError:
+        return MISSING
+    try:
+        out, err = proc.communicate(timeout=max(1, timeout))
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        return None
+    except BaseException:
+        kill_group(proc)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def last_json(text):
+    for line in reversed((text or "").strip().splitlines()):
+        try:
+            v = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(v, dict):
+            return v
+    return None
+
+
+def line_of(root, path, old):
+    try:
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return 0
+    i = text.find(old)
+    return text.count("\n", 0, i) + 1 if i >= 0 else 0
+
+
+def short(s, n=80):
+    s = s.replace("\n", "\\n")
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+class Run:
+    """What the checks of one turn share."""
+
+    def __init__(self, root, deadline, env, bindir, workdir):
+        self.root, self.deadline, self.env, self.bindir, self.workdir = root, deadline, env, bindir, workdir
+        self.first = True          # the file being checked has the whole budget
+        self.waited = False        # ... unless a job for it has waited for the heavy lock
+        self.limit = None          # seconds per mutant, as the canary's baseline of this file's tests sized it
+
+    def left(self):
+        return self.deadline - time.time()
+
+
+def result(code, note="", survivors=(), mutants=0, retry=False):
+    """One file's outcome. RETRY: not remembered, because this turn's budget caused it. CAPPED says how many generated
+    mutants were run, when not all. CUT, for survivors of a run the budget stopped, says how far it got. MODEL_CODE and MODEL_NOTE say what went wrong with the model's mutants when the
+    generator's verdict stands (MODEL_CODE also carries a generator failure when the model's verdict is the only one),
+    and STOP is a stop to act on once that verdict is recorded."""
+    return {"code": code, "note": note, "survivors": list(survivors), "mutants": mutants, "retry": retry,
+            "capped": "", "model_code": "", "model_note": "", "stop": None, "untested": False, "parts": "", "cut": ""}
+
+
+def cancel_job(run, batch, wait=True):
+    """Cancel the job started for BATCH, if there is one, and with WAIT return its final result."""
+    jobbin = os.path.join(run.bindir, "mutate-job")
+    for _ in range(10):                  # a job just started may not have recorded its process yet
+        p = run_tool([jobbin, "cancel", "--batch", batch], run.root, 10, run.env)
+        if p is None or p is MISSING or "try again" not in p.stderr:
+            break
+        time.sleep(0.3)
+    if not wait:
+        return None
+    p = run_tool([jobbin, "wait", "--batch", batch, "--max-wait", "10"], run.root, 20, run.env)
+    return last_json(p.stdout) if p is not None and p is not MISSING else None
+
+
+def job_timeout(run, source, final):
+    shortened = not run.first or run.waited or bool((final or {}).get("queuedS"))
+    return result("job-timeout", "mutation run for %s timed out and was cancelled" % source, retry=shortened)
+
+
+def gate(run, batch, cmd, source, *flags):
+    """`mutate-job gate` on BATCH within what is left of the budget: (result line, exit code, None), or
+    (None, None, an outcome) when there is no result to read."""
+    left = run.left()
+    if left < 10:
+        return None, None, result("budget", "out of time before running the mutants of " + source)
+    env = dict(run.env, MUTATE_JOB_MUTBOX="off")
+    jobbin = os.path.join(run.bindir, "mutate-job")
+    wait = str(int(left - 3))
+    try:
+        p = run_tool([jobbin, "gate", batch, "--cmd", cmd, *flags, "--dir", run.root, "--max-wait", wait,
+                      "--job-cap", wait], run.root, left, env)
+        res = last_json(p.stdout) if p is not None and p is not MISSING else None
+        running = p is None or (res is not None and (p.returncode == 10 or res.get("running")))
+        final = cancel_job(run, batch) if running else res
+    except BaseException:                      # the job is detached: without this it runs on, holding the lock
+        cancel_job(run, batch, wait=False)
+        raise
+    if p is MISSING:
+        return None, None, result("tool-missing", "mutate-job was not found")
+    run.waited = run.waited or bool((final or {}).get("queuedS"))
+    if running:
+        if res and res.get("phase") == "queued":
+            return None, None, result("lock-busy", "another mutation job held the heavy-job lock for the rest of the "
+                                                   "budget; %s was not tested" % source)
+        # what was judged before the cancel: survivors in the job's last result, the count in its progress line
+        return None, None, dict(job_timeout(run, source, final), final=final or {}, done=(res or {}).get("done"))
+    if res is None:
+        return None, None, result("result-unreadable", unreadable(source))
+    return res, p.returncode, None
+
+
+def unreadable(source):
+    return "mutate-job's result could not be read for %s; nothing is known about it" % source
+
+
+def failed(run, res, rc, source):
+    """The outcome of a result that says it did not run properly, else None."""
+    if rc == 3 or res.get("restored") is False:
+        return result("not-restored", "mutate-job reports the tree was not restored; check git status")
+    problem = str(res.get("problem") or "")
+    if "job timed out" in problem:
+        return job_timeout(run, source, res)
+    if problem:
+        if "baseline" in problem and NO_TESTS_EXIT in problem:
+            return result("no-tests", "no mutants run for %s: its test command ran no tests" % source)
+        code = "baseline-red" if "baseline" in problem else "job-problem"
+        return result(code, "no mutants run for %s: %s" % (source, short(problem, 100)))
+    return None
+
+
+def with_canary(text):
+    """TEXT with a raise ahead of all it runs: after its docstring and `from __future__` imports, which must stay first,
+    else before its first statement, which leaves a shebang and a coding line where they are."""
+    bom = text[:1] if text.startswith("\ufeff") else ""           # it stays first, or the canary does not compile
+    data = text[len(bom):].encode("utf-8")
+    try:
+        body = ast.parse(text[len(bom):]).body
+    except (SyntaxError, ValueError):                             # not readable by this Python: the top is the best guess
+        return bom + CANARY + text[len(bom):]
+    head = 1 if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0].value, "value", None), str) else 0
+    while head < len(body) and isinstance(body[head], ast.ImportFrom) and body[head].module == "__future__":
+        head += 1
+    lines = data.splitlines(keepends=True)                        # bytes: split, and counted, as ast counts
+    if head:                                                      # on its last line: whatever follows it there stays valid
+        last = body[head - 1]
+        at = sum(map(len, lines[:last.end_lineno - 1])) + last.end_col_offset
+        added = "; " + CANARY.rstrip("\n")
+    elif body:
+        first = min(n.lineno for n in [body[0], *getattr(body[0], "decorator_list", [])])
+        if getattr(body[0], "decorator_list", []):                # an expression in parentheses can start below its "@"
+            while first > 1 and not lines[first - 1].lstrip(b" \t\x0c").startswith(b"@"):    # a form feed may lead
+                first -= 1
+        at, added = sum(map(len, lines[:first - 1])), CANARY
+    else:
+        at, added = len(data), "\n" + CANARY
+    return bom + (data[:at] + added.encode() + data[at:]).decode("utf-8")
+
+
+def canary(run, source, cmd):
+    """None when the tests run the copy of SOURCE: a mutant that breaks it on import is caught. Else the outcome."""
+    try:
+        with open(os.path.join(run.root, source), encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    except UnicodeDecodeError:
+        return result("not-imported", "%s skipped: it is not UTF-8" % source)
+    path = os.path.join(run.workdir, "canary.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump([{"file": source, "old": text, "new": with_canary(text)}], fh)
+    res, rc, out = gate(run, path, cmd, source)
+    if out:
+        return out
+    bad = failed(run, res, rc, source)
+    if bad:
+        return bad
+    if rc == 2 and res.get("caught") == 0 and res.get("survived") == 0:
+        return result("canary-failed", "the canary for %s got no verdict (flaky tests, or it could not be run); "
+                                       "skipped, nothing sent" % source)
+    if rc == 0 and res.get("caught") == 1 and res.get("survived") == 0:
+        run.limit = res.get("timeoutS")
+        return None
+    if rc == 1 and res.get("survived") == 1:
+        return result("not-imported", "the tests do not run the copy of %s (an installed package, or no import of it?); "
+                                      "skipped, nothing sent" % source)
+    return result("result-unreadable", unreadable(source))
+
+
+def write_diff(run, diff):
+    path = os.path.join(run.workdir, "change.diff")
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+        fh.write(diff)
+    return path
+
+
+def generate(run, source, diff, batch):
+    """Write rule-based mutants of the changed lines to BATCH. (None, "N of M" note or "") or (the outcome, "")."""
+    if run.left() < 10:
+        return result("budget", "out of time before " + source), ""
+    cap = env_int("BUGBAIT_HOOK_MAX_MUTANTS", 8)
+    diff_file = write_diff(run, diff)
+    try:
+        p = run_tool([os.path.join(run.bindir, "mutation-generate"), source, "--diff", diff_file, "--max", str(cap),
+                      "--out", batch], run.root, min(60, run.left() - 2), run.env)
+    finally:
+        os.unlink(diff_file)
+    if p is None:
+        return result("generate-failed", "mutation-generate timed out on " + source, retry=True), ""
+    if p is MISSING:
+        return result("tool-missing", "mutation-generate was not found"), ""
+    if p.returncode == 1:
+        return result("nothing-to-mutate", "no mutant to make on the changed lines of " + source), ""
+    if p.returncode != 0:
+        why = (p.stderr.strip().splitlines() or ["no reason given"])[-1][:120]
+        return result("generate-failed", "mutation-generate could not run for %s (%s)" % (source, why)), ""
+    count = re.search(r"(\d+) of (\d+) candidates", p.stderr)
+    if count and int(count[1]) == cap < int(count[2]):
+        return None, "only %s of %s generated mutants run for %s" % (count[1], count[2], source)
+    return None, ""
+
+
+def split_diff(diff, size):
+    """DIFF, of one file, as diffs of at most SIZE characters where its lines allow: whole hunks while they fit, a longer
+    hunk cut between lines, each piece under a hunk header of its own. Parts that add no line are left out."""
+    lines = diff.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    first = next((i for i, x in enumerate(lines) if x.startswith("@@")), len(lines))
+    head = "".join(x + "\n" for x in lines[:first])
+    room = max(1, size - len(head))
+    pieces, old, new = [], 0, 0                   # [old start, new start, body]
+    for x in lines[first:]:
+        m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", x)
+        if m:
+            old, new = int(m[1]), int(m[2])
+            pieces.append([old, new, []])
+            continue
+        body = pieces[-1][2]
+        if body and sum(len(b) + 1 for b in body) + len(x) + 40 > room:      # 40: the header
+            pieces.append([old, new, []])
+        pieces[-1][2].append(x)
+        old += x[:1] in (" ", "-")
+        new += x[:1] in (" ", "+")
+    parts, now, adds = [], "", False
+    for old, new, body in pieces:
+        hunk = "@@ -%d,%d +%d,%d @@\n" % (old, sum(b[:1] in (" ", "-") for b in body),
+                                         new, sum(b[:1] in (" ", "+") for b in body)) + "".join(b + "\n" for b in body)
+        if now and len(now) + len(hunk) > room:
+            parts, now, adds = parts + [head + now] * adds, "", False
+        now += hunk
+        adds = adds or any(b.startswith("+") for b in body)
+    return parts + [head + now] * adds
+
+
+def propose(run, source, cmd, diff, batch, cap, until=None):
+    """Ask for CAP mutants of one file's diff, or of a part of it, not waiting past UNTIL. None when BATCH was written,
+    else the outcome."""
+    left = run.left()
+    if left < 10:
+        return result("budget", "out of time before " + source)
+    diff_file = write_diff(run, diff)
+    asked = env_int("BUGBAIT_HOOK_MODEL_TIMEOUT", 60)
+    model_timeout = max(1, min(asked, int(left / 2), int(until - time.time()) if until else asked))
+    slow = result("propose-timeout", "the model did not answer in time for " + source,
+                  retry=run.waited or model_timeout < asked or left - 2 < model_timeout + 30 and not run.first)
+    started = time.time()
+    try:
+        p = run_tool([os.path.join(run.bindir, "mutation-propose"), "--repo", run.root, "--diff", diff_file,
+                      "--out", batch, "--cmd", cmd, "--max", str(cap),
+                      "--timeout", str(model_timeout)], run.root, min(model_timeout + 30, left - 2),
+                     dict(run.env, TMPDIR=run.workdir))   # its temporary files go when ours do
+    finally:
+        os.unlink(diff_file)                      # source text: gone as soon as it has been sent
+    if p is None:
+        return slow
+    if p is MISSING:
+        return result("tool-missing", "mutation-propose was not found")
+    if p.returncode == 1:
+        return result("propose-empty", "no usable mutant proposed for " + source)
+    if p.returncode != 0:
+        if time.time() - started >= model_timeout:
+            return slow
+        why = (p.stderr.strip().splitlines() or ["no reason given"])[-1][:120]
+        return result("propose-failed", "mutation-propose could not run for %s (%s)" % (source, why))
+    return None
+
+
+def read_survivors(run, source, res, entries):
+    """[(where, what)] for every survivor in the result. One that matches no entry keeps mutate's own line."""
+    by_id = {str(e.get("id") or i): e for i, e in enumerate(entries, 1) if isinstance(e, dict)}
+    listed = res.get("survivors") if isinstance(res.get("survivors"), list) else []
+    out = []
+    for s in listed:
+        s = s if isinstance(s, dict) else {"line": s}
+        e = by_id.get(str(s.get("id")))
+        if e and isinstance(e.get("file"), str) and isinstance(e.get("old"), str) and isinstance(e.get("new"), str):
+            made = isinstance(e.get("line"), int)         # the generator's: its OLD can be a fragment, so say what it is
+            out.append(("%s:%d" % (e["file"], e["line"] if made else line_of(run.root, e["file"], e["old"])),
+                        "%s -> %s" % (short(e["old"]), short(e["new"]))
+                        + ("  [%s]" % short(str(e.get("label"))) if made else "")))
+        else:
+            out.append((source, short(str(s.get("line") or s), 160)))
+    count = res.get("survived")
+    if isinstance(count, int) and count > len(out):
+        out.append((source, "%d more survivor(s) mutate-job counted but did not list" % (count - len(out))))
+    return out
+
+
+def run_batch(run, source, cmd, entries, *flags):
+    """Run ENTRIES, mutants of SOURCE, through `mutate-job gate`. Returns a result()."""
+    batch = os.path.join(run.workdir, "batch.json")
+    with open(batch, "w", encoding="utf-8") as fh:
+        json.dump(entries, fh)
+    if run.limit:                             # the canary timed these tests: no need for the job to time them again
+        flags += ("--timeout", str(run.limit))
+    res, rc, out = gate(run, batch, cmd, source, *flags)
+    os.unlink(batch)
+    if out:
+        return cut_short(run, source, entries, out) if "final" in out else out
+    n = len(entries)
+    survivors = read_survivors(run, source, res, entries)
+    bad = failed(run, res, rc, source)
+    if survivors:                                  # reported whatever else went wrong
+        note = bad["note"] if bad and bad["code"] == "not-restored" else ""
+        return result("not-restored" if note else "survived", note, survivors, n)
+    if bad:
+        return dict(bad, mutants=n)
+    total, caught = res.get("total"), res.get("caught")
+    if not (isinstance(total, int) and isinstance(caught, int) and res.get("survived") == 0 and total > 0):
+        return result("result-unreadable", unreadable(source), mutants=n)
+    if rc == 0 and caught == total:
+        return result("clean", mutants=n)
+    if rc == 2 and caught < total:
+        return result("partial", "no survivor for %s, but only %d of %d mutants got a verdict" % (source, caught, total),
+                      mutants=n)
+    return result("result-unreadable", unreadable(source), mutants=n)
+
+
+def cut_short(run, source, entries, out):
+    """OUT, a run stopped by the budget, with what it had judged by then. A survivor printed by then is a survivor."""
+    final, done = out.pop("final"), out.pop("done")
+    survivors = read_survivors(run, source, {"survivors": final.get("survivors")}, entries)
+    if final.get("restored") is False:
+        return dict(failed(run, final, None, source), survivors=survivors, mutants=len(survivors))
+    # the job counts the lines that are a verdict; `done` counts every line mutate printed, a not-run, flaky or
+    # unresolved one too, and the job lists only the first ten of the not-run ones
+    judged = final.get("judged")
+    if not isinstance(judged, int):
+        judged = (done if isinstance(done, int) else 0) - len(final.get("notRunLines") or ())
+    done = max(judged, len(survivors))
+    had = "%d of %d mutants" % (done, len(entries))
+    cut = "only %s for %s had a verdict before the budget ran out" % (had, source)
+    if survivors:
+        return dict(result("survived", cut, survivors, done), cut=cut)
+    return dict(out, note="%s after %s had a verdict" % (out["note"], had), mutants=done, cut=cut)
+
+
+def load_batch(path):
+    """The entries of a batch file, or None when it is not a non-empty list."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            entries = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return entries if isinstance(entries, list) and entries else None
+
+
+def mutated(text, entry):
+    """TEXT as ENTRY leaves it: what tells two ways of writing one mutant apart from two mutants."""
+    at = 0
+    for _ in range(entry.get("line", 1) - 1):
+        at = text.find("\n", at) + 1
+    at = text.find(entry["old"], at)
+    return None if at < 0 else text[:at] + entry["new"] + text[at + len(entry["old"]):]
+
+
+def proposed(run, source, cmd, diff, cap, until):
+    """(the model's entries for SOURCE from DIFF, None), or ([], the outcome)."""
+    batch = os.path.join(run.workdir, "proposed.json")
+    out = propose(run, source, cmd, diff, batch, cap, until)
+    if out:
+        return [], out
+    entries = load_batch(batch)
+    if entries is None:
+        return [], result("propose-invalid", "mutation-propose wrote no usable batch for " + source)
+    os.unlink(batch)
+    entries = [e for e in entries
+               if isinstance(e, dict) and isinstance(e.get("file"), str) and os.path.normpath(e["file"]) == source]
+    if not entries:                               # a mutant elsewhere says nothing about this change
+        return [], result("propose-empty", "no usable mutant proposed for " + source)
+    return entries, None
+
+
+def diff_limit():
+    """(BUGBAIT_HOOK_MAX_DIFF as a number or None when it is unset or unusable, what to say about it)."""
+    raw = os.environ.get("BUGBAIT_HOOK_MAX_DIFF", "").strip()
+    try:
+        value = int(raw) if raw else None
+    except ValueError:
+        value = -1
+    if value is not None and value < 0:
+        return None, "BUGBAIT_HOOK_MAX_DIFF %s is not a whole number, 0 or more; 20000 used" % short(repr(raw), 40)
+    return value, ""
+
+
+def model_mutants(run, source, cmd, diff, generated):
+    """Ask the model for mutants of one file's diff, in parts when it is long, and run those GENERATED does not already
+    hold. Returns a result()."""
+    limit, setting = diff_limit()       # set by you, it is a cap on what is sent, not the size of a part
+    if limit is not None and len(diff) > limit:
+        why = "BUGBAIT_HOOK_MAX_DIFF is 0" if not limit else "its diff is over BUGBAIT_HOOK_MAX_DIFF (%d)" % limit
+        return result("huge-diff", "%s not sent to the model: %s" % (source, why))
+    size = min(limit or 20000, MODEL_DIFF_LIMIT)
+    cap = env_int("BUGBAIT_HOOK_MAX_MUTANTS", 8)
+    parts = split_diff(diff, size) if len(diff) > size else [diff]
+    ask = parts[:cap]
+    if not ask:
+        return result("propose-empty", "no usable mutant proposed for " + source)
+    each = -(-cap // len(ask))
+    until = time.time() + run.left() / 2          # the other half is for running what comes back
+    entries, bad, answered, late = [], None, 0, False
+    for n, part in enumerate(ask):
+        if n and until - time.time() < 10:
+            late = True
+            break
+        got, out = proposed(run, source, cmd, part, each, until if n else None)
+        entries += got
+        answered += not out or out["code"] == "propose-empty"
+        bad = bad or out
+        if out and out["code"] in ("budget", "tool-missing"):
+            break
+    said = "the model saw %d of %d parts of %s's diff" % (answered, len(parts), source) if answered < len(parts) else ""
+    said = "; ".join(x for x in (setting, said) if x)
+    retry = bool(bad and bad["retry"]) or late and (run.waited or not run.first)
+    if not entries:
+        return dict(bad or result("propose-empty", "no usable mutant proposed for " + source), retry=retry, parts=said)
+    with open(os.path.join(run.root, source), encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    made = {mutated(text, e) for e in generated}
+    new = []
+    for e in entries:
+        what = mutated(text, e)
+        if what not in made:
+            made.add(what)
+            new.append(e)
+    r = run_batch(run, source, cmd, new[:cap], "--limits") if new else result("clean")
+    return dict(r, parts=said, retry=r["retry"] or retry)
+
+
+def model_configured():
+    return any(os.environ.get(k, "").strip() for k in ("BUGBAIT_ASK_CMD", "BUGBAIT_MODEL_URL", "BUGBAIT_MODEL"))
+
+
+def combine(source, ours, theirs):
+    """OURS, the generator's result, with THEIRS, the model's, added. Nothing that went wrong with theirs takes
+    anything from ours."""
+    survivors = ours["survivors"] + theirs["survivors"]
+    ran = theirs["mutants"] if theirs["code"] in ("clean", "survived", "not-restored", "job-timeout") else 0
+    # what is not remembered for the generator is not for the model either; survivors still block only once
+    retry = ours["retry"] or theirs["retry"] or theirs["code"] in NOT_REMEMBERED
+    out = dict(ours, survivors=survivors, mutants=ours["mutants"] + ran, retry=retry, parts=theirs["parts"],
+               cut=ours["cut"] or (("the model's mutants: " + theirs["cut"]) if theirs["cut"] else ""))
+    if theirs["code"] == "not-restored":
+        return dict(out, code="not-restored", note=theirs["note"] or ours["note"])
+    if survivors and ours["code"] == "clean":
+        out["code"] = "survived"
+    if theirs["code"] in ("job-timeout", "partial") and not survivors and ours["code"] == "clean":
+        out["code"] = "partial"                             # part was not judged: not clean
+    if theirs["code"] == "survived" and theirs["note"]:      # cut short by the budget, with survivors
+        out["model_note"] = theirs["note"]
+    if theirs["code"] not in ("clean", "survived"):
+        note = theirs["note"]
+        if theirs["code"] in ("budget", "lock-busy"):     # the file itself was tested: say what was not
+            why = "out of time" if theirs["code"] == "budget" else "another mutation job held the heavy-job lock"
+            note = "model mutants of %s not tested (%s)" % (source, why)
+        out.update(model_code=theirs["code"], model_note=note)
+    return out
+
+
+def check_file(run, source, cmd, diff):
+    """One file: canary, the generator's mutants, then the model's. Returns a result()."""
+    run.limit = None
+    shape = limits.full_suite(["sh", "-c", cmd])
+    if shape:
+        note = "no mutants run for %s: its test command runs the full suite (%s)" % (source, shape)
+        return dict(result("job-problem", note), untested=True)
+    out = canary(run, source, cmd)
+    if out:
+        return dict(out, untested=True)
+    if os.environ.get("BUGBAIT_HOOK_GENERATE", "").strip() == "0":
+        return model_mutants(run, source, cmd, diff, [])
+    batch = os.path.join(run.workdir, "generated.json")
+    entries = []
+    ours, capped = generate(run, source, diff, batch)
+    if not ours:
+        entries = load_batch(batch)
+        os.unlink(batch)
+        if entries is None:
+            entries, ours = [], result("generate-failed", "mutation-generate wrote no usable batch for " + source)
+        else:
+            ours = run_batch(run, source, cmd, entries)
+            if ours["code"] in ("clean", "survived", "partial"):
+                ours["capped"] = capped
+    # past these, a second job would fail as the first did, or there is no time for one
+    if not model_configured() or ours.get("cut") or ours["code"] not in ("clean", "survived", "partial", "nothing-to-mutate",
+                                                       "generate-failed"):
+        return ours
+    try:
+        theirs = model_mutants(run, source, cmd, diff, entries)
+    except Stop as e:                             # what the generator found is still handed back
+        return dict(ours, stop=e)
+    except Exception as e:
+        theirs = result("hook-error", "hook error (%s) on the model's mutants of %s" % (type(e).__name__, source))
+    if ours["code"] in ("nothing-to-mutate", "generate-failed"):      # the model's is then the only verdict
+        if ours["code"] == "generate-failed":
+            theirs.update(model_code=ours["code"], model_note=ours["note"])
+        return dict(theirs, retry=theirs["retry"] or ours["retry"])
+    return combine(source, ours, theirs)
+
+
+def state_key(root, cmd, *paths):
+    settings = [cmd] + [os.environ.get(k, "") for k in SETTINGS]
+    return digest(root, *paths) + hashlib.sha256("\0".join(settings).encode()).hexdigest()[:8]
+
+
+def quiet():
+    """From here on a stop signal is ignored: what is left is only reporting."""
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def current_key(root, source):
+    """SOURCE's test module (None when there is none), the command that runs it ("" when there is none) and the key of
+    what would be checked now."""
+    if os.path.realpath(os.path.join(root, source)) != os.path.join(root, source):
+        return None, "", "link:" + os.path.realpath(os.path.join(root, source))
+    test = find_test_module(root, source)
+    cmd = test_command(root, source, test) if test else ""
+    return test, cmd, state_key(root, cmd, *([source, test] if test else [source]))
+
+
+def work(payload, started):
+    if os.environ.get(GUARD):
+        raise Stop("reentered-env")
+    if payload.get("stop_hook_active"):
+        raise Stop("reentered")
+    cwd = payload.get("cwd") or os.getcwd()
+    top = git(cwd, "rev-parse", "--show-toplevel").stdout.strip()
+    root = os.path.realpath(top)
+    base = os.environ.get("BUGBAIT_HOOK_BASE") or "HEAD"
+    asked = env_int("BUGBAIT_HOOK_BUDGET", 300)
+    budget = max(asked, BUDGET_FLOOR)
+    deadline = started + budget
+    files, links, has_base = changed_files(root, base)
+    if not files and not links:
+        raise Stop("no-changes")
+    store = Store(root)
+    session = str(payload.get("session_id") or "none")
+    data, seen = store.load(session)
+    env = dict(os.environ)
+    env[GUARD] = "1"
+    notes, lines, outcomes, mutants, tested = [], [], [], 0, 0
+    renames = renamed_from(root, base) if has_base else {}
+    max_files = env_int("BUGBAIT_HOOK_MAX_FILES", 3)
+    skipped_cap, stopped = 0, False
+    with_survivors = {}          # remembered only once the report is complete
+    caught = []                  # the files this run checked with every mutant caught
+    still = []                   # what an earlier turn said of files it could not check, unchanged since
+    capped, model_notes, model_codes = [], [], []
+    cuts = []                    # how far the runs that the budget stopped, with survivors, got
+
+    def remember(source, value):
+        seen[source] = value
+        store.save(data, session, seen)
+
+    def settled(source, key):
+        return seen.get(source) in (key, "!" + key)        # "!" is how an earlier version marked some of them
+
+    try:
+        for source in links:
+            key = current_key(root, source)[2]
+            if not settled(source, key):
+                remember(source, key)
+                notes.append("%s skipped: it is a symlink, or under one" % source)
+                outcomes.append("symlink")
+        with tempfile.TemporaryDirectory(prefix="bugbait-hook-") as workdir:
+            run = Run(root, deadline, env, os.environ.get("BUGBAIT_HOOK_BIN") or HERE, workdir)
+            for source in files:
+                if run.left() < 15:                     # room for the canary, the model and the run
+                    notes.append("out of time before " + source)
+                    outcomes.append("budget")
+                    break
+                try:
+                    test, cmd, key = current_key(root, source)
+                    if settled(source, key):
+                        continue
+                    before = str(seen.get(source, "")).split("\n", 1)
+                    if before[0] == "~" + key:
+                        still.append(before[-1])
+                        continue
+                    if not cmd:
+                        remember(source, key)
+                        notes.append("%s skipped: %s needs pytest, which python3 cannot import" % (source, test) if test
+                                     else "no test module found for " + source)
+                        outcomes.append("no-runner" if test else "no-test")
+                        continue
+                    if tested >= max_files:
+                        skipped_cap += 1
+                        continue
+                    old = renames.get(source)
+                    diff = file_diff(root, source, base, has_base, old)
+                    if not diff.strip() or (old and "\n@@" not in diff):    # or only its name changed
+                        remember(source, key)             # no change in its text: nothing to check
+                        continue
+                    run.first, run.waited = not tested, False
+                    tested += 1
+                    r = check_file(run, source, cmd, diff)
+                except Stop:
+                    raise
+                except Exception as e:                  # this file only: what is already found still counts
+                    notes.append("hook error (%s) on %s" % (type(e).__name__, source))
+                    outcomes.append("hook-error")
+                    continue
+                outcomes.append(r["code"])
+                capped += [x for x in (r["capped"], r["parts"]) if x]
+                model_notes += [r["model_note"]] if r["model_note"] else []
+                model_codes += [r["model_code"]] if r["model_code"] else []
+                if r["code"] == "clean":
+                    caught.append(source)
+                mutants += r["mutants"]
+                if r["note"]:
+                    notes.append(r["note"])
+                lines += ["%s  %s  (run: %s)" % (where, what, cmd) for where, what in r["survivors"]]
+                cuts += [r["cut"]] if r["cut"] else []
+                if r["code"] not in NOT_REMEMBERED:
+                    if r["survivors"]:          # whatever else happened: blocked once, not again for the same content
+                        # cut short: blocked once all the same, but later turns repeat that not all was checked
+                        with_survivors[source] = "~%s\n%s" % (key, r["cut"]) if r["cut"] else key
+                    elif not (r["retry"] or r["stop"]):
+                        remember(source, "~%s\n%s" % (key, r["note"]) if r["untested"] else key)
+                if r["stop"]:
+                    raise r["stop"]
+                if r["code"] in ("tool-missing", "budget", "lock-busy"):
+                    break
+    except Stop as e:
+        if not lines:
+            raise
+        stopped = e.code == "killed"
+        notes.append(e.note)
+        outcomes.append(e.code)
+    quiet()
+    if skipped_cap:
+        notes.append("%d more changed file(s) not tested (limit %d per turn)" % (skipped_cap, max_files))
+    if with_survivors and not stopped:                  # output from a stopped hook may never be read
+        seen.update(with_survivors)
+        store.save(data, session, seen)
+    if not outcomes and not tested:
+        raise Stop("already-checked", "; ".join(still))     # uncut: a cut would drop whole files
+    if asked < BUDGET_FLOOR:
+        notes.append("BUGBAIT_HOOK_BUDGET raised to %d" % BUDGET_FLOOR)
+    store.log({"ts": int(time.time()), "outcome": "survived" if lines else (outcomes[0] if len(set(outcomes)) == 1 else "mixed"),
+               "outcomes": sorted(set(outcomes + model_codes)), "files": tested, "mutants": mutants, "survived": len(lines),
+               "wallS": round(time.time() - started, 1)})
+    extra = capped + model_notes
+    said = extra + (["; ".join(notes)[:300]] if notes else []) + still
+    note = "bugbait: " + "; ".join(said) if said else ""
+    if lines:
+        reason = ("bugbait: %d mutant(s) of your changes survived; the tests pass with each of them. "
+                  "Add or tighten a test so each fails, then stop.\n" % len(lines)) + "\n".join(lines)
+        reason += "".join("\n" + x for x in capped + cuts)
+        if "not-restored" in outcomes:
+            reason += "\nmutate-job reports the tree was not restored; check git status."
+        return dict({"decision": "block", "reason": reason}, **({"systemMessage": note} if note else {}))
+    if tested and set(outcomes) == {"clean"} and not notes:
+        names = ", ".join(caught)
+        said = "bugbait: %d mutant(s) in the files checked this turn were caught" % mutants
+        said += ": " + names if len(names) <= 200 else " (%d file(s))" % len(caught)
+        return {"systemMessage": "; ".join([said] + extra + still)}
+    if note:
+        return {"systemMessage": note}
+    return None
+
+
+def terminated(signum, frame):
+    """A stop signal unwinds like any other stop: children killed, the job cancelled, the temporary directory removed."""
+    quiet()
+    raise Stop("killed", "stopped before it finished")
+
+
+def main():
+    started = time.time()
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, terminated)
+    try:
+        raw = sys.stdin.read()
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        try:
+            out = work(payload, started)
+        finally:
+            quiet()                  # however it ended
+    except Stop as s:
+        out = {"systemMessage": "bugbait: " + s.note} if s.note else None
+        try:
+            if s.code not in ("reentered", "reentered-env"):
+                root = git(payload.get("cwd") or os.getcwd(), "rev-parse", "--show-toplevel", check=False).stdout.strip()
+                if root:
+                    Store(root).log({"ts": int(time.time()), "outcome": s.code, "files": 0, "mutants": 0, "survived": 0})
+        except Exception:
+            pass
+    except Exception as e:                  # the hook must never trap the agent
+        out = {"systemMessage": "bugbait: hook error (%s); turn allowed to end" % type(e).__name__}
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

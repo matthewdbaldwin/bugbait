@@ -1,0 +1,1451 @@
+#!/usr/bin/env python3
+"""mutate-job gate BATCH.json [--cmd 'TEST CMD' | -- CMD...] [--dir D] [--shards N] [--timeout S] [--max-wait S] [--job-cap S] [--out FILE] [--limits] [--link-env] [--cache]
+mutate-job wait|status|cancel JOB | --batch BATCH.json
+mutate-job reap
+mutate-job where [--dir D]
+
+With neither --cmd nor `-- CMD`, a batch whose every entry has its own "cmd" needs no runner. Otherwise the runner comes
+from DIR's package.json: vitest if it depends on vitest, else jest if it depends on jest (run as
+node_modules/.bin/vitest run, node_modules/.bin/jest --runInBand), else a usage error.
+
+One detached job for a mutation batch, so whoever asked for it waits in a few long blocking calls and
+never polls (a model that waits with sleep/tail loops spends a turn per poll: one gate agent used 582).
+
+`gate` checks the batch (`mutate --check`), times a baseline for each distinct test command the batch uses (the --cmd, and each entry's own "cmd"), two runs of each,
+sets the per-mutation timeout from the slowest run (max(60, ceil(3 x slowest baseline)) s, widened by half per extra shard, or --timeout, rounded up to whole seconds: the mutation box's forced command takes an integer), then runs the batch in the background (on the mutation box through `mutbox run` when DIR is the git top and the
+box answers, else `mutate --isolate [--shards N] --batch` here; MUTATE_JOB_MUTBOX=off keeps it here), and waits up to --max-wait seconds (default 100) for it. The job outlives this call.
+With neither MUTBOX_TRANSPORT nor MUTBOX_HOSTS set, the box is `ssh mutbox-worker`: when ssh_config and DNS give that
+name no address (and no proxy would resolve it), the run stays here without trying ssh and `boxNote` says so.
+
+Output: one JSON line, for a script or an agent to read:
+  {"file", "total", "caught", "survived", "notRun", "unresolved" (killed by --timeout and again alone: neither caught nor survived; exit 2), "reused" (how many verdicts --cache took from the cache instead of running; 0 without it), "survivors": [{"id", "line"}], "restored", "problem",
+   "exit", "job", "shards", "shardsEffective" (what mutate ran: lower than shards when the machine had fewer idle cores), "shardsNote" ("" or why), "timeoutS", "baselineS", "wallS", "notRunLines", "ranOn": "mutbox"|"local" (null when the job died), "boxNote" (only when the box did not run it: "mutbox skipped: why", or after a fallback the box's own words, 300 characters),
+   "queuedS", "queuedBehind" (only after a wait for the heavy lock: seconds waited, and who held it when the wait began),
+   "lane": "light"|"heavy" and "laneWhy" (light skipped the heavy lock, below),
+   "jobCapS" (the mutate phase's cap in seconds), "fallbackCapS" (only after a box run fell back here: the seconds of it the local run got), "lockHeldBy" (only when the lock was held at the start and the batch went to the box without queueing)}
+  `judged` (only when the job-cap stopped the run or it was cancelled: how many of the lines mutate had printed were a verdict, CAUGHT, SURVIVED or NO-COVERAGE; a not-run, flaky or unresolved line is not).
+  Outside a git working tree the batch runs in a temporary copy of DIR (no --shards, and every batch file must be inside DIR),
+  so DIR's files are not edited. Test commands must use relative paths there: one that names DIR by its absolute path tests
+  the unchanged files.
+  `survivors[].line` is mutate's SURVIVED or NO-COVERAGE line verbatim (NO-COVERAGE: no test ran the line, so it was not run); `id` is the batch entry's id (its 1-based position
+  when it has none). `restored` is false when `git status --short` in DIR differs after the run.
+  `problem` is empty, or says why nothing (or not everything) ran: a batch entry that does not apply
+  (the BAD lines of `mutate --check`; with --limits, `mutate --check --limits` also refuses a batch of more than 18 entries, two entries
+  on one line, or a test command that runs the full suite, as a "check:" problem naming --limits, before any baseline), a red baseline (the job runs each command's baseline twice and sizes the timeout from the slowest run; a problem names the command when the batch has more than one, and a problem in a command's second run says "(second run)"), a baseline killed by --timeout, or by MUTATE_JOB_BASELINE_MAX (default 3600 s per baseline run, mutate-job's own, so not with --timeout; "baseline timed out (infra, nothing tested)", as mutate's exit 9: not a red suite), a baseline that could not run (exit 126 or 127: the
+  sandbox or the command could not start), a baseline killed (exit 137) twice running: "killed-by-memory", a mutate refusal, "cancelled", "job died".
+--job-cap S (or MUTATE_JOB_CAP) limits the mutate phase (default ceil(1.5 x entries x timeoutS) + 300 s, not divided by --shards, since mutate lowers them to the idle cores at run time; one clock for the whole phase, so a mutbox run that falls back to a local one leaves the local run only what is left, a wait for the heavy lock on that fallback not counted; it starts at the batch,
+not in the queue or the baseline): past it mutate's whole process group (its own session) gets SIGTERM (it restores its file), SIGKILL after 30 s (MUTATE_JOB_KILL_GRACE; a value that is not a number means 30), the heavy lock is freed and the job
+ends exit 2 "job timed out (infra, nothing tested)" with every count 0 (a mutation killed by the cap would read CAUGHT), or exit 3 when the file was not restored. A cancel stops mutate the same way but ends 130.
+--cache gives the run a verdict cache: MUTATE_VERDICT_CACHE=<DIR's git common dir>/bugbait-verdicts, so every worktree of the clone shares it.
+mutate then reuses a stored CAUGHT or SURVIVED verdict when the mutated file's bytes, the change, the command and every test file in the tree (a path under
+test/tests/__tests__/spec, or named test_*, *_test.*, *.test.*, *.spec.*) are the same, and a changed one of them runs the mutation again. Not in the key: a source file
+other than the mutated one, and the environment; so use it for a delta round of one PR, not across branches. A catch by the timeout is never stored. It applies to a run
+here (not on the mutation box) and to a DIR that is a git working tree; elsewhere the run is as without it. "reused" counts the verdicts it took.
+--out FILE keeps mutate's own output (the verdict lines and the summary) in FILE, for people to read.
+While the job runs: {"running": true, "job", "phase": check|queued|baseline|mutate, "done", "total", "elapsedS"}, and while queued also "queuedS" and "heldBy".
+
+Exit code: 0 all caught, 1 a survivor, 2 a problem or an entry not run, 3 a file was not restored, or the baseline
+run turned a batch file (or its directory) into a link, so nothing was mutated (check `git status` first), 130 cancelled, 10 still running (run `wait JOB` again). Call `wait` with a Bash timeout
+of 600000 ms and --max-wait 540: one call then covers nine minutes. An agent's first `gate` call uses --max-wait 60 instead, so a job queued behind another is reported within a minute.
+
+  wait JOB     waits up to --max-wait for the job and prints the same line (a finished job prints its
+               result again). `wait --batch BATCH.json` takes the newest job started for that batch file
+               instead of a job id: a second session finishes a round the first stalled in, with no id.
+               A job whose runner died is buried the same way from any session: exit 2, "job died", and its --out file says so.
+  status JOB   the same without waiting
+  cancel JOB   stops the job; mutate puts every file back, and wait then reports exit 130
+  where        prints {"runsOn": "mutbox"|"local", "why"}: where a batch from D (default here) would run now. Local when
+               MUTATE_JOB_MUTBOX=off, there is no mutbox, D is not its git top, the default box has no host, or its ssh
+               port takes no TCP connection within 5 s (a named box, or one behind a proxy, counts as the box), or $HOME is not the account's
+               home (mutbox then contacts no box: see the top of bin/mutbox). A scheduler can read it.
+  reap         stops every unfinished job whose worktree is gone or replaced, and says so. A job also does it
+               itself: it records its worktree's device and inode at gate, looks every MUTATE_JOB_WATCH seconds (default 5) while
+               queued, in the baseline and in the mutate phase, and after two misses running stops like a cancel with exit 130 and
+               problem "reaped: worktree gone" (or "replaced": a different directory now stands at the path). Only a missing path counts: any other stat error is
+               ignored. A job younger than MUTATE_JOB_REAP_MIN_AGE (30 s) is not swept. cancel and reap signal a pid only while its
+               kernel start time is the one recorded at gate (a reused pid is left alone: "skipped (pid reused)"). A heavy-lock holder that is not a
+               mutate-job is named and left alone.
+
+One heavy job at a time per box: after its check a job takes the flock at $HEAVY_LOCK (default
+~/.cache/heavy-job.lock; `off` disables) and, while another holds it, shows phase "queued" and waits (cancel works).
+While it is queued, a `gate`, `wait` or `status` call writes who holds the lock to stderr, at once and then every 60 s (MUTATE_JOB_QUEUE_NOTE seconds):
+`mutate-job: queued 1m00s for the heavy lock, held by mutate-job j-... (pid N, in DIR), held 4m10s; `heavy-lock who` says more` (`heavy-lock` is an optional helper outside this repo that adds the holder's session and review rounds). Another holder (flock, a wrapper script) shows its program, pid, directory and run time, never its arguments.
+The lock is held through the baseline and freed while mutbox runs the batch; a box that cannot be reached means the lock is taken again for the local run.
+A batch that finds the lock held when it would take it, and would go to the mutation box, does not queue: it goes to the
+box at once with no baseline here (the box's mutate runs its own), under --timeout or MUTATE_JOB_BOX_TIMEOUT (default 600 s), and
+its line carries "lockHeldBy" (who held the lock). Its whole-job cap is built from 120 s a mutation (not that timeout), and a
+default box whose ssh port does not answer (as `where` checks it) queues here at once. If the box then does not run it, the job queues here as above, times its
+baseline under the lock (unless --timeout was given) and runs the batch here, its cap then built from that baseline's timeout, less the box run's time. MUTATE_JOB_MUTBOX=off, or no host for the box, queues as before.
+The light lane skips all of this: a batch whose every test command is a plain `python3 -m unittest MOD...` or
+`python3 tests/test_x.py` over modules tests/run_all.py measured under 10 s on each of their last 3 runs (and under 10 s
+together; run_all-timings.json in DIR's common git dir, or RUN_ALL_TIMINGS) neither queues for the lock nor holds it, and its
+test commands get no HEAVY_LOCK_HELD. A light job whose own baseline takes 10 s or more is demoted to heavy before its mutations
+run: it queues for the lock, holds it and exports HEAVY_LOCK_HELD ("laneWhy" starts "demoted:"). A slower, unmeasured or
+other command is heavy. MUTATE_JOB_LIGHT_LANE=off: all heavy.
+`flock ~/.cache/heavy-job.lock CMD` makes any other heavy command (an install, a full test run) queue the same way.
+The job exports HEAVY_LOCK_HELD=<lock path> to its test commands, and a wrapper of yours that takes the same lock can skip it when it sees that, so an install
+run from inside a job does not wait on the job's own lock. A hand-written `flock` inside a job's --cmd would: don't.
+
+Jobs live in $MUTATE_JOB_DIR (default ~/.cache/mutate-jobs); a directory untouched for 7 days is removed
+when the next gate starts. Run the suite's mutations from one place at a time per tree: --isolate keeps the
+tree free to edit, but two batches at once share the machine and each other's timing.
+"""
+import atexit
+import fcntl
+import json
+import math
+import os
+import re
+import runpy
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))      # a checkout: the repo root, for bugbait/ (an install finds it in site-packages)
+from bugbait import module_timings  # noqa: E402
+MUTATE = os.environ.get("MUTATE_JOB_MUTATE") or os.path.join(HERE, "mutate")  # the override is for the tests
+MUTBOX = os.environ.get("MUTATE_JOB_MUTBOX") or os.path.join(HERE, "mutbox")  # "off" keeps every run on this box
+BOX_HOST = "mutbox-worker"      # the host in mutbox's default transport
+KEEP_DAYS = 7
+MUTATE_BASELINE_TIMEOUT = 9   # mutate's exit for a baseline killed by --timeout: on the box that is its speed, so the batch runs here like a refusal
+CANNOT_RUN = (126, 127)   # as in mutate: the shell's (or a sandbox wrapper's) "could not run": CMD never ran, so the baseline says nothing
+KILLED = (137, -9)        # SIGKILL as the shell reports it, and as Python reports a direct child
+DEFAULT_MAX_WAIT = 100.0
+DEFAULT_QUEUE_NOTE = 60.0
+DEFAULT_BOX_TIMEOUT = 600
+HELD_CAP_TIMEOUT = 120    # seconds a mutation, for the whole-job cap of a batch sent to the box with no baseline here
+
+_VERDICT = re.compile(r"^(\d+)/\d+ (CAUGHT|SURVIVED|NOT-RUN|FLAKY|UNRESOLVED|NO-COVERAGE)\b.*$", re.M)
+_SUMMARY = re.compile(r"^(\d+) caught, (\d+) survived, (\d+) not run(?:, (\d+) unresolved)?$", re.M)
+
+
+def jobs_root():
+    return os.environ.get("MUTATE_JOB_DIR") or os.path.expanduser("~/.cache/mutate-jobs")
+
+
+def heavy_lock_path():
+    """The one lock every heavy job on this box shares (a gate, an install and a mutation run
+    started together can exhaust a machine's memory). HEAVY_LOCK=off turns it off; HEAVY_LOCK=PATH moves it."""
+    v = os.environ.get("HEAVY_LOCK")
+    if v == "off":
+        return None
+    return v or os.path.expanduser("~/.cache/heavy-job.lock")
+
+
+def held_env():
+    """Tells a child that this process holds the heavy lock, so it must not queue on it (a wrapper script can check this)."""
+    path = heavy_lock_path()
+    return {"HEAVY_LOCK_HELD": path} if path else {}
+
+
+def take_heavy_lock(cancelled, on_wait):
+    """Block until this job holds the heavy-job lock; the lock lasts as long as the returned file stays
+    open (the kernel drops it if the job dies). Calls on_wait() once if it has to queue. None when
+    cancelled while queued, or when the lock is off."""
+    path = heavy_lock_path()
+    if path is None:
+        return open(os.devnull)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fh = open(path, "a")
+    waited = False
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if not waited:
+                waited = True
+                on_wait()
+            if cancelled:
+                fh.close()
+                return None
+            time.sleep(0.2)
+
+
+def try_heavy_lock():
+    """The heavy-job lock if it is free now (a file to keep open, as take_heavy_lock returns), else None: no waiting."""
+    path = heavy_lock_path()
+    if path is None:
+        return open(os.devnull)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fh = open(path, "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def box_timeout():
+    """Seconds per mutation for a batch sent to the box with no local baseline to size it: MUTATE_JOB_BOX_TIMEOUT, default 600."""
+    try:
+        v = math.ceil(float(os.environ.get("MUTATE_JOB_BOX_TIMEOUT") or DEFAULT_BOX_TIMEOUT))
+    except ValueError:
+        return DEFAULT_BOX_TIMEOUT
+    return v if 0 < v < float("inf") else DEFAULT_BOX_TIMEOUT
+
+
+def lock_pid(path, table):
+    """The pid holding the flock on PATH according to TABLE (the text of /proc/locks), or None. A "->" line is a waiter."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    for line in table.splitlines():
+        f = line.split()
+        if len(f) > 5 and f[1] == "FLOCK" and f[5] == want:
+            return int(f[4])
+    return None
+
+
+def age_text(seconds):
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def proc_age(pid):
+    """Seconds since the process started, or None."""
+    try:
+        return max(0.0, float(read_text("/proc/uptime").split()[0]) - int(proc_start(pid)) / os.sysconf("SC_CLK_TCK"))
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def describe_holder(path):
+    """Who holds the lock at PATH, and for how long. A mutate-job says when it took the lock (its "locked" file);
+    for any other process only its run time is known. Its arguments are not printed: they may hold anything."""
+    pid = lock_pid(path, read_text("/proc/locks"))
+    if pid is None:
+        return "an unknown process (/proc/locks names no holder)"
+    argv = read_text(f"/proc/{pid}/cmdline").split("\0")
+    held = None
+    # Why: argv[2] == "_run" alone is not enough; another tool may take that argument, and load_spec would then read a job dir that is not ours.
+    if len(argv) > 3 and os.path.basename(argv[1]) == "mutate-job" and argv[2] == "_run":
+        spec = load_spec(argv[3])
+        what, cwd = f"mutate-job {spec.get('id') or os.path.basename(argv[3])}", spec.get("dir")
+        try:
+            held = max(0.0, time.time() - float(read_text(jpath(argv[3], "locked"))))
+        except ValueError:
+            pass
+    else:
+        what = os.path.basename(argv[0]) or "a process"
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+    who = f"{what} (pid {pid}{f', in {cwd}' if cwd else ''})"
+    if held is not None:
+        return f"{who}, held {age_text(held)}"
+    age = proc_age(pid)
+    return who if age is None else f"{who}, running {age_text(age)}"
+
+
+def queue_note_seconds():
+    try:
+        return float(os.environ.get("MUTATE_JOB_QUEUE_NOTE") or DEFAULT_QUEUE_NOTE)
+    except ValueError:
+        return DEFAULT_QUEUE_NOTE
+
+
+BASELINE_CAPPED = 124     # timeout(1)'s answer for a command it had to kill
+
+
+def baseline_cap():
+    """Seconds the baseline may run: a suite that hangs there holds the heavy lock until someone notices (a 7 h job did)."""
+    try:
+        return float(os.environ.get("MUTATE_JOB_BASELINE_MAX") or 3600)
+    except ValueError:
+        return 3600.0
+
+
+def clear_pidfile(path):
+    """The baseline is over: its pid may be reused, so a dead runner's cleanup must not signal it."""
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def proc_start(pid):
+    """The kernel's start time of a process (field 22 of /proc/PID/stat), or None: with the pid it names one process, not a reused pid."""
+    stat = read_text(f"/proc/{pid}/stat")
+    try:
+        return stat.rsplit(") ", 1)[-1].split()[19]
+    except IndexError:
+        return None
+
+
+def worktree_id(path):
+    """[device, inode] of the directory PATH, or None when it cannot be read: the identity a job records at start."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino]
+
+
+def worktree_state(path, ident):
+    """"ok", "gone" (no such path, or not a directory any more), "replaced" (a different directory now stands there) or "unknown"
+    (a stat error that is not a missing path: a stale or unmounted share must not stop a job). IDENT None, a job from before
+    the identity was recorded, is judged by the path alone."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "gone"
+    except OSError:
+        return "unknown"
+    if not stat.S_ISDIR(st.st_mode):
+        return "gone"
+    if ident is not None and [st.st_dev, st.st_ino] != list(ident):
+        return "replaced"
+    return "ok"
+
+
+def wait_until_gone(path, ident, interval, nap=time.sleep, state=worktree_state):
+    """Block until PATH is gone or replaced on two looks running, INTERVAL apart (a rebase or `git worktree repair` can hide a tree for a
+    moment), and return which. An unknown look breaks the streak."""
+    misses = 0
+    while True:
+        seen = state(path, ident)
+        if seen in ("gone", "replaced"):
+            misses += 1
+            if misses >= 2:
+                return seen
+        else:
+            misses = 0
+        nap(interval)
+
+
+def noting_state(job_dir):
+    """worktree_state that writes one line to the job's err file the first time a look is "unknown" (a stat error that is not a missing path),
+    so a job that carries on past one says why. The mutate phase reopens err, so a line from before it can be replaced."""
+    noted = []
+
+    def look(path, ident):
+        seen = worktree_state(path, ident)
+        if seen == "unknown" and not noted:
+            noted.append(1)
+            try:
+                with open(jpath(job_dir, "err"), "a") as fh:
+                    fh.write(f"mutate-job: could not tell whether {path} is still there (a stat error that is not a missing path); carrying on\n")
+            except OSError:
+                pass
+        return seen
+    return look
+
+
+def watch_seconds():
+    try:
+        return float(os.environ.get("MUTATE_JOB_WATCH") or 5)
+    except ValueError:
+        return 5.0
+
+
+def reap_min_age():
+    """A job younger than this is never swept: its pid file may not be written yet."""
+    try:
+        return float(os.environ.get("MUTATE_JOB_REAP_MIN_AGE") or 30)
+    except ValueError:
+        return 30.0
+
+
+def kill_pidfile_group(pidfile, sig=signal.SIGKILL):
+    """A dead runner's cleanup: signal the process group named in PIDFILE (the baseline's or the mutate run's), only while the pid file's pid still is that process (a reused pid is left alone)."""
+    parts = read_text(pidfile).split()
+    if len(parts) != 2 or not parts[0].isdecimal() or int(parts[0]) <= 0 or proc_start(parts[0]) != parts[1]:
+        return
+    try:
+        os.killpg(int(parts[0]), sig)
+    except OSError:
+        pass
+
+
+def run_capped(cmd, cwd, env, cap, cancelled=(), pidfile=None):
+    """subprocess.run(capture_output) that kills the whole process group after cap seconds (BASELINE_CAPPED) or at a cancel (-9)."""
+    proc = subprocess.Popen(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    start = proc_start(proc.pid)
+    if pidfile and start:      # the child has its own session: a dead runner's cleanup reaches it only through this
+        write_atomic(pidfile, f"{proc.pid} {start}")
+    end = time.monotonic() + cap
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.5)
+            clear_pidfile(pidfile)
+            done = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+            done.capped = False
+            return done
+        except subprocess.TimeoutExpired:
+            if not cancelled and time.monotonic() < end:
+                continue
+        capped = not cancelled
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, err = proc.communicate()
+        clear_pidfile(pidfile)
+        done = subprocess.CompletedProcess(cmd, BASELINE_CAPPED if capped else -9, out, err)
+        done.capped = capped      # a suite that itself exits 124 is a red baseline, not a capped one
+        return done
+
+
+# ── the whole-job cap on the mutate phase ───────────────────────────
+
+def default_job_cap(n, timeout_s):
+    """Seconds the mutate phase may run: 1.5 x the worst case (every one of N mutations hits its own timeout, one at a time: mutate lowers
+    --shards to the idle cores at run time, so the requested shards say nothing about the real speed) + 300. A guard against hangs, not a tight bound."""
+    return math.ceil(1.5 * n * timeout_s) + 300
+
+
+def job_cap_of(spec, timeout_s):
+    """The mutate phase's limit in seconds: --job-cap / MUTATE_JOB_CAP when given, else the default for this batch. The one place the rule lives."""
+    return spec.get("job_cap") or default_job_cap(len(spec["entries"]), timeout_s)
+
+
+def kill_grace():
+    """Seconds mutate gets after SIGTERM to put its file back before SIGKILL."""
+    try:
+        return float(os.environ.get("MUTATE_JOB_KILL_GRACE") or 30)
+    except ValueError:
+        return 30.0
+
+
+def stop_pidfile_group(pidfile, grace):
+    """A dead runner's cleanup of a mutate group: SIGTERM (it restores its file) to the group of the pid in PIDFILE while that pid still is the
+    leader, then SIGKILL to the group after GRACE (mutate's window to put its file back: not cut by --max-wait) if any member is still there,
+    whether or not the leader is: a shard worker, or a child that ignores TERM, outlives a leader that exited on TERM and was reaped.
+    The KILL goes only to a group proven ours. The kernel does not reuse a pid while it is a live pgid, so a group whose leader is gone
+    is the one the file recorded; a leader that is there must still be the recorded process (same start time). The risk left is a full
+    pid wrap after the group died, and this check makes the signal never reach what that pid became."""
+    parts = read_text(pidfile).split()
+    if len(parts) != 2 or not parts[0].isdecimal() or int(parts[0]) <= 0:
+        return
+    pgid = int(parts[0])
+    if proc_start(pgid) not in (None, parts[1]):
+        return                                       # a reused pid: not our group, nothing to signal or wait for
+    signal_group(pgid, signal.SIGTERM)               # the leader may be gone already: the group still gets its TERM
+    stop = time.monotonic() + grace
+    while group_alive(pgid) and time.monotonic() < stop:
+        time.sleep(0.05)
+    if group_alive(pgid) and proc_start(pgid) in (None, parts[1]):
+        signal_group(pgid, signal.SIGKILL)
+
+
+def signal_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def run_with_cap(argv, cwd, env, out_path, err_path, cap, cancelled, grace, pidfile=None):
+    """Run argv in its own session, stdout/stderr to files; (returncode, stopped). Past CAP seconds, or at a cancel, the whole group gets
+    SIGTERM (mutate restores its file and stops its shard workers; mutbox's ssh child goes with it), and SIGKILL after GRACE more (also
+    for a member that outlives a mutate which exited on TERM). A run that has exited by then keeps its own verdict (stopped False).
+    The runner's own group no longer reaches the run (a cancel is SIGTERM to that group), so a cancel is forwarded here, and PIDFILE
+    names the run for a dead runner's cleanup."""
+    end = time.monotonic() + cap
+    with open(out_path, "w") as out, open(err_path, "w") as err:
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err, env=env, start_new_session=True)
+        start = proc_start(proc.pid)
+        if pidfile and start:
+            write_atomic(pidfile, f"{proc.pid} {start}")
+        try:
+            while True:
+                try:
+                    return proc.wait(timeout=max(0.0, min(0.5, end - time.monotonic()))), False
+                except subprocess.TimeoutExpired:
+                    if not cancelled and time.monotonic() < end:
+                        continue
+                break
+            if proc.poll() is not None:      # it finished as the cap fired: the verdict stands
+                return proc.returncode, False
+            stop = time.monotonic() + grace
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            rc = None
+            try:
+                rc = proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+            while rc is not None and group_alive(proc.pid) and time.monotonic() < stop:      # workers still putting their files back
+                time.sleep(0.05)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            return (proc.wait() if rc is None else rc), True
+        finally:
+            clear_pidfile(pidfile)
+
+
+def poll_seconds():
+    try:
+        return float(os.environ.get("MUTATE_JOB_POLL") or 1)
+    except ValueError:
+        return 1.0
+
+
+def usage_error(msg):
+    sys.stderr.write(f"mutate-job: {msg}\n")
+    return 2
+
+
+def timeout_floor():
+    """The least per-mutation timeout: 60 s. MUTATE_JOB_TIMEOUT_FLOOR overrides it for the tests, as MUTATE_JOB_MUTATE does the mutate."""
+    try:
+        return max(1, int(os.environ["MUTATE_JOB_TIMEOUT_FLOOR"]))
+    except (KeyError, ValueError):
+        return 60
+
+
+def timeout_for(baseline_s, shards=1):
+    """Per-mutation timeout: 3 x the baseline, at least 60 s (a hung CMD is killed and counts as caught). The old 15 s floor
+    gave a 5 s suite 15 s, and a loaded box killed mutations that were not hung.
+    N shards share the machine, so each run is slower than the serial baseline (a heavy suite missed a 41 s
+    limit, its baseline in each of 4 shards killed): scale it by 1 + (shards - 1) / 2, so 2 shards get 1.5x."""
+    base = max(timeout_floor(), math.ceil(3 * baseline_s))
+    return math.ceil(base * (1 + (shards - 1) / 2)) if shards > 1 else base
+
+
+_LOWERED = re.compile(r"^mutate: --shards (\d+) lowered to (\d+) \(free cores: \d+\)$", re.M)
+
+
+def parse_verdicts(out):
+    """[(index, kind, whole line)] for each verdict line mutate printed."""
+    return [(int(m.group(1)), m.group(2), m.group(0)) for m in _VERDICT.finditer(out)]
+
+
+def parse_summary(out):
+    """(caught, survived, not run) from mutate's summary line, or None."""
+    m = _SUMMARY.search(out)
+    return tuple(int(x) for x in m.groups()[:3]) if m else None
+
+
+def parse_unresolved(out):
+    """The N of mutate's ", N unresolved" summary ending (a mutation killed by --timeout that timed out again alone), else 0."""
+    m = _SUMMARY.search(out)
+    return int(m.group(4) or 0) if m else 0
+
+
+# ── files of one job ──────────────────────────────────────────────────────────
+
+def use_box(cwd):
+    """Whether this run may go to the mutation box: not switched off, and DIR is the git top (mutbox reads the batch's paths from there)."""
+    if MUTBOX == "off" or not os.access(MUTBOX, os.X_OK):      # no mutbox beside this script: run here
+        return False
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, text=True, capture_output=True)
+    return top.returncode == 0 and os.path.realpath(top.stdout.strip()) == os.path.realpath(cwd)
+
+
+def box_skip_note():
+    """Why mutbox's default box cannot be there, or "" to try it. A box named by MUTBOX_TRANSPORT or
+    MUTBOX_HOSTS is mutbox's to try, and so is a name a proxy resolves or a config `ssh -G` cannot read."""
+    if os.environ.get("MUTBOX_TRANSPORT") or any(h.strip() for h in os.environ.get("MUTBOX_HOSTS", "").split(",")):
+        return ""
+    try:
+        cfg = subprocess.run(["ssh", "-G", "--", BOX_HOST], text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    opts = dict(line.split(" ", 1) for line in cfg.stdout.splitlines() if " " in line)
+    host = opts.get("hostname")
+    if cfg.returncode or not host or any(opts.get(k, "none") != "none" for k in ("proxyjump", "proxycommand")):
+        return ""
+    try:
+        socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError) as e:      # UnicodeError: an empty or over-long label in a mistyped HostName
+        return (f"mutbox skipped: no host for `ssh {BOX_HOST}` ({host} does not resolve: {getattr(e, 'strerror', None) or e}); "
+                "ran here. Add the ssh_config alias, or set MUTBOX_HOSTS or MUTBOX_TRANSPORT")
+    return ""
+
+
+def other_home():
+    """mutbox's reason for contacting no box from this $HOME, or "". Asked of the mutbox beside this script, so the rule
+    is in one place (run_path, not an import: no bytecode is left in bin/)."""
+    try:
+        return runpy.run_path(os.path.join(HERE, "mutbox"))["other_home"]()
+    except OSError:
+        return ""
+
+
+def box_answers():
+    """"" when the default box's ssh port takes a TCP connection (or there is nothing this side can check: a named box,
+    a proxy, a config `ssh -G` cannot read), else why not. A connect only: the box's forced command is never run.
+    Under another $HOME (other_home) no box is connected to, a named one included."""
+    refused = other_home()
+    if refused:
+        return refused
+    if os.environ.get("MUTBOX_TRANSPORT") or any(h.strip() for h in os.environ.get("MUTBOX_HOSTS", "").split(",")):
+        return ""
+    try:
+        cfg = subprocess.run(["ssh", "-G", "--", BOX_HOST], text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    opts = dict(line.split(" ", 1) for line in cfg.stdout.splitlines() if " " in line)
+    host = opts.get("hostname")
+    if cfg.returncode or not host or any(opts.get(k, "none") != "none" for k in ("proxyjump", "proxycommand")):
+        return ""
+    try:
+        port = int(opts.get("port") or 22)
+        socket.create_connection((host, port), timeout=5).close()
+    except (OSError, ValueError, UnicodeError) as e:
+        return f"`ssh {BOX_HOST}` ({host}:{opts.get('port') or 22}) did not answer: {getattr(e, 'strerror', None) or e}"
+    return ""
+
+
+def where(cwd):
+    """{"runsOn": "mutbox"|"local", "why"}: where a batch from cwd would run now."""
+    if MUTBOX == "off":
+        return {"runsOn": "local", "why": "MUTATE_JOB_MUTBOX=off"}
+    if not os.access(MUTBOX, os.X_OK):
+        return {"runsOn": "local", "why": f"no mutbox at {MUTBOX}"}
+    if not use_box(cwd):
+        return {"runsOn": "local", "why": f"{cwd} is not its git top (mutbox reads the batch's paths from there)"}
+    why = box_skip_note() or box_answers()
+    return {"runsOn": "local", "why": why} if why else {"runsOn": "mutbox", "why": ""}
+
+
+def cmd_where(argv):
+    cwd = os.getcwd()
+    if argv[:1] == ["--dir"] and len(argv) == 2:
+        cwd = os.path.abspath(argv[1])
+    elif argv:
+        return usage_error("where takes only --dir DIR")
+    print(json.dumps(where(cwd)))
+    return 0
+
+
+def jpath(job_dir, name):
+    return os.path.join(job_dir, name)
+
+
+def read_text(path, default=""):
+    try:
+        with open(path, errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def write_atomic(path, text):
+    tmp = f"{path}.{os.getpid()}.tmp"  # one name per writer: wait and status may both write a result
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def load_spec(job_dir):
+    return json.loads(read_text(jpath(job_dir, "job.json"), "{}") or "{}")
+
+
+def alive(pid):
+    """A process that is running. A zombie (killed, parent not yet waiting) is not."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat = read_text(f"/proc/{pid}/stat")
+    return not (stat and stat.rsplit(") ", 1)[-1][:1] == "Z")
+
+
+def batch_files(entries):
+    """The files a batch mutates: only these can be left changed by a run."""
+    return sorted({e["file"] for e in entries if isinstance(e, dict) and isinstance(e.get("file"), str)})
+
+
+def place(path):
+    """(is PATH a link, the real path of its directory): a test command that changes either has pointed the file somewhere else."""
+    return os.path.islink(path), os.path.realpath(os.path.dirname(os.path.abspath(path)))
+
+
+def git_status(cwd, paths=()):
+    """`git status --short`, limited to PATHS when given (the real tree is only at risk there)."""
+    r = subprocess.run(["git", "-C", cwd, "status", "--short"] + (["--"] + list(paths) if paths else []),
+                       text=True, capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def tail(text, n=300):
+    text = text.strip()
+    return text if len(text) <= n else "..." + text[-n:]
+
+
+def cache_dir_of(cwd):
+    """The verdict cache directory for the clone that holds CWD (its git common dir, shared by every worktree), or None outside git."""
+    r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=cwd, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    return os.path.join(r.stdout.strip(), "bugbait-verdicts") if r.returncode == 0 and r.stdout.strip() else None
+
+
+def in_git(cwd):
+    """Whether DIR is inside a git working tree, which `mutate --isolate` needs."""
+    r = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=cwd, text=True, capture_output=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+class CannotCopy(Exception):
+    pass
+
+
+def copy_folder(cwd, batch, tmp):
+    """For a DIR outside git: a copy of DIR under TMP, and a copy of BATCH whose files are the copy's own. Returns
+    (copy, batch path). Raises CannotCopy with the reason."""
+    root = os.path.realpath(cwd).rstrip("/") + "/"
+    if (os.path.realpath(tmp) + "/").startswith(root):
+        raise CannotCopy(f"the job folder is inside {cwd}, so the copy would contain itself (set MUTATE_JOB_DIR elsewhere)")
+    with open(batch) as fh:
+        entries = json.load(fh)
+    for e in entries:
+        # the real path, so a link inside the folder leads to the copied file and not back to the real one
+        real = os.path.realpath(os.path.join(cwd, e["file"]))
+        if not real.startswith(root):
+            raise CannotCopy(f"{e['file']} is outside {cwd}; without git the batch runs in a copy of that folder only")
+        e["file"] = real[len(root):]
+    copy = os.path.join(tmp, "tree")
+    try:
+        shutil.copytree(cwd, copy, symlinks=True)
+    except (OSError, shutil.Error) as err:
+        raise CannotCopy(f"could not copy {cwd}: {str(err)[:300]}")
+    path = os.path.join(tmp, "batch.json")
+    with open(path, "w") as fh:
+        json.dump(entries, fh)
+    return copy, path
+
+
+# ── the job (runs detached) ───────────────────────────────────────────────────
+
+def run_job(job_dir):
+    """Run the job. A crash while the worktree is gone or replaced is the same ending as the watcher's: "reaped", not "job died" (whichever
+    of the two noticed the missing tree first, the caller sees one status)."""
+    try:
+        return run_job_steps(job_dir)
+    except Exception:
+        spec = load_spec(job_dir)
+        if not spec.get("dir"):      # no job spec to judge: stat("") would read as "gone"
+            raise
+        seen = worktree_state(spec["dir"], spec.get("wt"))
+        if seen not in ("gone", "replaced") or read_text(jpath(job_dir, "result.json")):
+            raise
+        res = {"file": spec.get("batch", ""), "total": 0, "caught": 0, "survived": 0, "notRun": 0, "unresolved": 0, "survivors": [], "reused": 0,
+               "restored": True, "exit": 130, "job": spec.get("id", ""), "shards": spec.get("shards", 1), "shardsEffective": spec.get("shards", 1),
+               "shardsNote": "", "timeoutS": None, "baselineS": None, "notRunLines": [], "unresolvedLines": [], "ranOn": None,
+               "problem": f"reaped: worktree {seen}"}      # the tree is gone, and the batch ran in a throwaway copy
+        write_atomic(jpath(job_dir, "result.json"), json.dumps(res))
+        return 130
+
+
+def run_job_steps(job_dir):
+    spec = load_spec(job_dir)
+    cancelled = []
+    signal.signal(signal.SIGTERM, lambda *_: cancelled.append(1))
+    cwd, cmd = spec["dir"], spec["cmd"]
+    reaped = []      # why the job stopped itself: "gone" or "replaced"
+
+    def stop_self(why):
+        reaped.append(why)
+        if os.getpgrp() == os.getpid():      # the runner leads its own group: the TERM reaches mutate and the mutbox call, as a cancel does
+            os.killpg(os.getpid(), signal.SIGTERM)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=lambda: stop_self(wait_until_gone(cwd, spec.get("wt"), watch_seconds(), state=noting_state(job_dir))), daemon=True).start()
+    started = time.monotonic()
+    files = batch_files(spec["entries"])
+    before = git_status(cwd, files)
+    write_atomic(jpath(job_dir, "before"), before or "")  # a dead runner's result is judged against this
+    res = {"file": spec["batch"], "total": 0, "caught": 0, "survived": 0, "notRun": 0, "unresolved": 0, "survivors": [], "reused": 0,
+           "restored": True, "problem": "", "exit": 2, "job": spec["id"], "shards": spec["shards"],
+           "shardsEffective": spec["shards"], "shardsNote": "", "timeoutS": None, "baselineS": None, "notRunLines": [], "unresolvedLines": [], "ranOn": "local"}
+
+    def finish(code, problem=""):
+        after = git_status(cwd, files)
+        res["restored"] = before == after
+        res["wallS"] = round(time.monotonic() - started, 1)
+        if cancelled:
+            why = reaped[0] if reaped else read_text(jpath(job_dir, "reaped")).strip()      # the sweep leaves its reason in a file
+            code, problem = 130, f"reaped: worktree {why}" if why else "cancelled"
+            if why:
+                res["restored"] = True      # the tree is gone, and the batch ran in a throwaway copy
+        if problem:
+            res["problem"] = problem
+        res["exit"] = code
+        if code != 3 and not res["restored"] and code in (0, 1):
+            code = res["exit"] = 3
+        write_atomic(jpath(job_dir, "result.json"), json.dumps(res))
+        return code
+
+    def phase(name):
+        write_atomic(jpath(job_dir, "phase"), name)
+
+    # 1. every OLD must be in its file exactly once
+    phase("check")
+    try:
+        chk = subprocess.run([MUTATE, "--check", spec["batch"]] + (["--limits"] + (["--"] + cmd if cmd else []) if spec.get("limits") else []),
+                             cwd=cwd, text=True, capture_output=True)
+    except OSError:      # the worktree went between the pid file and here
+        seen = worktree_state(cwd, spec.get("wt"))
+        if seen not in ("gone", "replaced"):
+            raise
+        reaped.append(seen)
+        cancelled.append(1)
+    else:
+        seen = worktree_state(cwd, spec.get("wt")) if chk.returncode != 0 else "ok"      # a check that failed because the tree went mid-run is not a bad batch
+        if seen == "ok" and chk.returncode != 0 and "No such file or directory" in chk.stdout + chk.stderr:
+            time.sleep(max(0.0, min(watch_seconds(), 2.0)))      # the tree may be half removed (the directory is still there, its files are not): look again once it has settled
+            seen = worktree_state(cwd, spec.get("wt"))
+        if seen in ("gone", "replaced"):
+            reaped.append(seen)
+            cancelled.append(1)
+    if cancelled:
+        return finish(130)
+    plain = not in_git(cwd)
+    if plain and spec["shards"] > 1:
+        return finish(2, "--shards needs a git repo here; run it without --shards")
+    if chk.returncode != 0:
+        bad = [ln for ln in chk.stdout.splitlines() if re.match(r"^\d+/\d+ BAD\b", ln)]
+        why = "; ".join(bad) if bad else tail(chk.stderr or chk.stdout)
+        return finish(2, tail("check: " + why, 800))
+
+    def lock_the_box():
+        """take_heavy_lock, keeping what a waiting caller and a later queuer read: who we queued behind, and when we got the lock."""
+        behind = []
+
+        def queued():
+            path = heavy_lock_path()
+            behind.extend([time.time(), describe_holder(path)])
+            write_atomic(jpath(job_dir, "queued"), json.dumps({"lock": path, "since": behind[0]}))
+            phase("queued")
+
+        lock = (None if cancelled else open(os.devnull)) if light else take_heavy_lock(cancelled, queued)
+        if behind:
+            res["queuedS"] = round(res.get("queuedS", 0) + time.time() - behind[0], 1)
+            res.setdefault("queuedBehind", behind[1])
+        if lock is not None:
+            write_atomic(jpath(job_dir, "locked"), str(time.time()))
+        return lock
+
+    # 1b. one heavy job at a time on the box: queue behind any other. A batch that finds the lock held and can go
+    # to the mutation box goes there instead of queueing, with no
+    # baseline here: the box's own mutate runs one under --timeout, the given one or box_timeout().
+    box_known = False
+    # 1a. the light lane: a batch whose every test command runs only modules tests/run_all.py measured under 10 s on
+    # each of their last 3 runs neither queues for the heavy lock nor holds it. Anything slower, unmeasured or not a plain
+    # unittest command is heavy. MUTATE_JOB_LIGHT_LANE=off makes every batch heavy.
+    commands = [e["cmd"] if isinstance(e, dict) and isinstance(e.get("cmd"), str) else cmd for e in spec["entries"]]
+    if os.environ.get("MUTATE_JOB_LIGHT_LANE") == "off":
+        light, res["laneWhy"] = False, "MUTATE_JOB_LIGHT_LANE=off"
+    else:
+        light, res["laneWhy"] = module_timings.lane(commands, module_timings.path_for(cwd))
+    res["lane"] = "light" if light else "heavy"
+    lock = open(os.devnull) if light else try_heavy_lock()
+    if lock is not None:
+        write_atomic(jpath(job_dir, "locked"), str(time.time()))      # when we got it: a queuer's note counts the holder's age from here
+    else:      # another job holds it
+        boxed = use_box(cwd)
+        skipped = box_skip_note() if boxed else ""
+        if boxed and not skipped:      # a box that is down: queue here at once, not after an ssh failure
+            down = box_answers()
+            skipped = f"mutbox skipped: {down}; ran here" if down else ""
+        box_known = True
+        if cancelled:
+            return finish(130)
+        if boxed and not skipped:
+            res["lockHeldBy"] = describe_holder(heavy_lock_path())
+        else:
+            lock = lock_the_box()
+            if lock is None:
+                return finish(130)
+    held_route = lock is None
+
+    def child_lock_env():
+        """HEAVY_LOCK_HELD for the test commands only when this job holds the lock: a light job does not."""
+        return {} if light else held_env()
+    # (held until this process exits)
+
+    # 2. a baseline per distinct command (two runs each), the slowest sizes the timeout
+    timeout_s = spec["timeout"]
+    if timeout_s is not None:
+        timeout_s = math.ceil(timeout_s)      # whole seconds: the box's forced command takes an integer, and a fraction rounds up so the cap never shrinks
+
+    def time_baselines():
+        """Runs the baselines and sets timeout_s; a finished job's exit code when one stops the job, else None."""
+        nonlocal timeout_s
+        phase("baseline")
+        places = {f: place(os.path.join(cwd, f)) for f in files}
+        commands = []      # (its own text or "", argv) for each distinct command an entry uses: each gets its own baseline
+        for e in spec["entries"]:
+            own = e.get("cmd") if isinstance(e, dict) and isinstance(e.get("cmd"), str) else None
+            argv = ["sh", "-c", own] if own is not None else cmd
+            if argv is not None and argv not in [x for _, x in commands]:
+                commands.append((own or "", argv))
+        times = []
+        # each command runs twice, the slower run sizes the timeout: one lucky-fast run made a limit a loaded box then missed
+        for name, bcmd, run_no in [(n, c, r) for n, c in commands for r in (1, 2)]:
+            which = "".join([f" ({name})" if name and len(commands) > 1 else "", " (second run)" if run_no == 2 else ""])
+            t0 = time.monotonic()
+            # delegation rows go to the job's own folder, whatever the caller set, as mutate does for its runs
+            # (so a test command's rows never reach a shared log)
+            def run_baseline():
+                return run_capped(bcmd, cwd, {**os.environ, "LOCAL_FIRST_LOG_DIR": jpath(job_dir, "delegations"), **child_lock_env()}, baseline_cap(), cancelled, jpath(job_dir, "baseline.pid"))
+            def capped_exit(run):    # the job's exit code when this baseline run was capped, else None: a hung suite would hold the heavy lock for ever, every other job with it
+                if run.capped:      # a cancel makes run_capped say not capped
+                    res["baselineS"] = round(time.monotonic() - t0, 1)
+                    return finish(2, tail(f"baseline timed out{which} (infra, nothing tested): the test command was still running after {baseline_cap():g} s and was killed "
+                                          f"(MUTATE_JOB_BASELINE_MAX sets the limit)", 600))
+                return None
+            base = run_baseline()
+            code = capped_exit(base)
+            if code is not None:
+                return code
+            if base.returncode in KILLED and not cancelled:    # SIGKILL: usually the kernel out of memory, with another run alongside. Once is no verdict
+                base = run_baseline()
+                code = capped_exit(base)      # the retry has its own cap: a job can hold the lock for 2 (retry) x 2 runs x each command x the limit
+                if code is not None:
+                    return code
+                if base.returncode in KILLED and not cancelled:
+                    res["baselineS"] = round(time.monotonic() - t0, 1)
+                    return finish(2, tail(f"baseline{which}: killed-by-memory: the test command was killed (exit {base.returncode}) twice running, "
+                                          f"most likely out of memory; nothing was tested. {tail(base.stdout + base.stderr, 200)}", 600))
+            res["baselineS"] = round(time.monotonic() - t0, 1)
+            if cancelled:
+                return finish(130)
+            linked = [f for f in files if place(os.path.join(cwd, f)) != places[f]]
+            if linked:      # mutate would edit through the link, and the copy would carry it: stop before anything is mutated
+                return finish(3, tail(f"baseline{which}: the test command turned {', '.join(linked)} (or its directory) into a link; nothing was mutated", 600))
+            if base.returncode in CANNOT_RUN:      # a sandbox that could not start is not a red test
+                return finish(2, tail(f"baseline{which}: the test command could not run (exit {base.returncode}); nothing was tested. "
+                                      f"{tail(base.stdout + base.stderr, 200)}", 600))
+            if base.returncode != 0:
+                return finish(2, tail(f"baseline{which}: the test command fails on the unchanged tree (exit {base.returncode}); "
+                                      f"make it green first. {tail(base.stdout + base.stderr, 200)}", 600))
+            times.append(time.monotonic() - t0)
+        res["baselineS"] = round(max(times), 1)
+        timeout_s = timeout_for(max(times), spec["shards"])
+        return None
+
+    if timeout_s is None and held_route:
+        timeout_s = box_timeout()
+    if timeout_s is None:
+        code = time_baselines()
+        if code is not None:
+            return code
+        # a light job whose baseline took LIGHT_S or more has got slower than its record says:
+        # demote it before the mutations run, so it queues for the heavy lock, holds it and tells its suite so
+        if light and res["baselineS"] is not None and res["baselineS"] >= module_timings.LIGHT_S:
+            light = False
+            res["lane"] = "heavy"
+            res["laneWhy"] = (f"demoted: baseline took {res['baselineS']:g} s (light: under {module_timings.LIGHT_S:g} s); "
+                              f"record: {res['laneWhy']}")[:600]
+            lock = lock_the_box()
+            if lock is None or cancelled:
+                return finish(130)
+    res["timeoutS"] = timeout_s
+
+    # 3. the batch, in a throwaway copy of the tree
+    phase("mutate")
+    shard_args = ["--shards", str(spec["shards"])] if spec["shards"] > 1 else []
+
+    # outside git there is no worktree to isolate in: the batch runs in a plain copy of the folder
+    run_dir, run_batch = cwd, spec["batch"]
+    if plain:
+        tmp = jpath(job_dir, "copy")      # a known place, so a job that dies can still be cleared up (bury_dead_job)
+        os.mkdir(tmp, 0o700)
+        atexit.register(shutil.rmtree, tmp, True)
+        try:
+            run_dir, run_batch = copy_folder(cwd, spec["batch"], tmp)
+        except CannotCopy as e:
+            return finish(2, tail(str(e), 600))
+
+    link_args = ["--link-env"] if spec.get("link_env") else []
+    cache_env = {"MUTATE_VERDICT_CACHE": cache_dir_of(cwd)} if spec.get("cache") and cache_dir_of(cwd) else {}
+
+    def local_argv_for(t):
+        return [MUTATE] + ([] if plain else ["--isolate"] + link_args) + shard_args + ["--batch", run_batch, "--timeout", str(t)] + (["--"] + cmd if cmd else [])
+    local_argv = local_argv_for(timeout_s)
+    box_argv = [MUTBOX, "run"] + link_args + shard_args + ["--timeout", str(timeout_s), spec["batch"]] + (["--"] + cmd if cmd else [])
+
+    # one deadline for the phase: a mutbox run that falls back to a local one shares it. With the lock held there is no baseline,
+    # so the cap is built from HELD_CAP_TIMEOUT a mutation, not the box's 600 s guess (~5 h for 20 mutations)
+    res["jobCapS"] = spec.get("job_cap") or default_job_cap(len(spec["entries"]), HELD_CAP_TIMEOUT) if held_route else job_cap_of(spec, timeout_s)
+    mutate_end = time.monotonic() + res["jobCapS"]
+    job_capped = False      # set when a mutate run was stopped by the whole-job cap (not the baseline's own cap)
+
+    def run_mutate(argv):
+        # unbuffered: mutate writes to a file here, and `done` is read from the lines it has printed so far
+        rc, timed_out = run_with_cap(argv, run_dir, {**os.environ, "PYTHONUNBUFFERED": "1", **child_lock_env(), **cache_env}, jpath(job_dir, "out"),
+                                     jpath(job_dir, "err"), max(0.0, mutate_end - time.monotonic()),
+                                     cancelled, kill_grace(), jpath(job_dir, "mutate.pid"))
+        nonlocal job_capped
+        if timed_out:
+            job_capped = True
+        return rc
+
+    rc = None
+    if not box_known:
+        boxed = use_box(cwd)
+        skipped = box_skip_note() if boxed else ""
+    if cancelled:      # during the check: ssh -G or the resolver can take a while, and no batch may start after it
+        return finish(130)
+    if skipped:
+        res["boxNote"] = skipped
+    elif boxed:
+        res["ranOn"] = "mutbox"
+        if lock is not None:
+            lock.close()        # the box does the heavy work: other jobs here need not queue behind it
+        box_from = time.monotonic()
+        rc = run_mutate(box_argv)
+        box_used = time.monotonic() - box_from
+        if not job_capped and rc in (2, MUTATE_BASELINE_TIMEOUT) and not parse_summary(read_text(jpath(job_dir, "out"))):
+            # exit 2 (or 9, mutate's baseline killed by --timeout: the box's speed) with no summary: nothing ran on the box, either because it did not answer or because it refused (the
+            # suite sees only PATH and LANG there, so one that is green here can be red there). The local baseline passed,
+            # so run it here and keep the box's words in the result (a refusal must not replace a verdict)
+            if cancelled:      # cancelled during the box run: do not start the batch here
+                return finish(130)
+            rc, res["ranOn"] = None, "local"
+            res["boxNote"] = tail(read_text(jpath(job_dir, "err")) or read_text(jpath(job_dir, "out")), 300)
+            queued_from = time.monotonic()
+            lock = lock_the_box()
+            if lock is None or cancelled:      # a cancel (SIGTERM to the group) can free the lock it was queued for: do not run the batch
+                return finish(130)
+            if held_route and spec["timeout"] is None:      # sent to the box with no baseline here: time one now, under the lock
+                timeout_s = None
+                code = time_baselines()
+                if code is not None:
+                    return code
+                res["timeoutS"] = timeout_s
+                local_argv = local_argv_for(timeout_s)
+                # the cap now comes from a real timeout: the full cap for it, less what the box run used
+                res["jobCapS"] = job_cap_of(spec, timeout_s)
+                mutate_end = time.monotonic() + max(0.0, res["jobCapS"] - box_used)
+            else:
+                mutate_end += time.monotonic() - queued_from      # queue time does not count against the cap: the local run gets what was left before it
+            res["fallbackCapS"] = round(mutate_end - time.monotonic(), 1)      # what the local run got of the cap
+            phase("mutate")
+    if rc is None:
+        rc = run_mutate(local_argv)
+    text, errtext = read_text(jpath(job_dir, "out")), read_text(jpath(job_dir, "err"))
+    lowered = _LOWERED.search(errtext)      # mutate lowered --shards to the cores the machine had idle
+    if lowered:
+        res["shardsEffective"], res["shardsNote"] = int(lowered.group(2)), lowered.group(0)[len("mutate: "):]
+    verdicts, summary = parse_verdicts(text), parse_summary(text)
+    if spec.get("out"):
+        os.makedirs(os.path.dirname(spec["out"]), exist_ok=True)
+        note = skipped or ("mutbox fallback: " + res["boxNote"] if res.get("boxNote") else "")
+        write_atomic(spec["out"], (note + "\n" if note else "") + text + (("\n" + errtext) if errtext else ""))
+    entries = spec["entries"]
+
+    def add_survivors():
+        for i, kind, line in verdicts:
+            if kind in ("SURVIVED", "NO-COVERAGE"):
+                ent = entries[i - 1] if 0 < i <= len(entries) and isinstance(entries[i - 1], dict) else {}
+                ident = ent.get("id")
+                res["survivors"].append({"id": str(i) if ident in (None, "") else str(ident), "line": line})
+
+    if job_capped:      # nothing counts: mutate kills a hung mutation and calls it CAUGHT, so a stopped run's lines are not a verdict
+        if lock is not None:
+            lock.close()      # idempotent: a mutbox run closed it already
+        res["notRunLines"] = [ln for _, k, ln in verdicts if k in ("NOT-RUN", "FLAKY")][:10]
+        res["judged"] = sum(1 for _, k, _ in verdicts if k in ("CAUGHT", "SURVIVED", "NO-COVERAGE"))      # not-run, flaky and unresolved lines are no verdict
+        if cancelled:      # a cancel stops the run the same way. What had already survived did pass its tests: listed, not counted
+            add_survivors()
+            return finish(130)
+        on = "mutbox" if res["ranOn"] == "mutbox" else "local mutate"
+        limit = res["jobCapS"]
+        return finish(2 if before == git_status(cwd, files) else 3,
+                      tail(f"job timed out (infra, nothing tested): the {on} run was still going after {limit:g} s and was stopped "
+                           f"({len(verdicts)} of {len(entries)} ran; MUTATE_JOB_CAP or --job-cap sets the limit)", 600))
+    if summary:
+        res["caught"], res["survived"], res["notRun"] = summary
+        res["unresolved"] = parse_unresolved(text)
+        res["total"] = sum(summary) + res["unresolved"]
+    res["reused"] = sum(1 for _, _, line in verdicts if line.endswith("cached)"))
+    add_survivors()
+    for i, kind, line in verdicts:
+        if kind in ("NOT-RUN", "FLAKY"):
+            res["notRunLines"].append(line)
+        elif kind == "UNRESOLVED":
+            res["unresolvedLines"].append(line)
+    res["notRunLines"] = res["notRunLines"][:10]
+    res["unresolvedLines"] = res["unresolvedLines"][:10]
+    if cancelled:
+        return finish(130)
+    if rc in (0, 1):
+        return finish(rc)
+    if rc == 3:
+        return finish(3, tail("mutate exit 3: a file was not restored: " + (errtext or text), 600))
+    if summary is None:
+        where = f" (without git the batch ran in a copy of {cwd}: a test that reaches outside that folder fails there)" if plain else ""
+        return finish(2, tail(f"mutate exit {rc}: " + (errtext or text).strip() + where, 600))
+    return finish(rc)  # exit 2 with a summary: some entries were not run (see notRunLines)
+
+
+# ── the caller side ───────────────────────────────────────────────────────────
+
+def progress(job_dir):
+    spec = load_spec(job_dir)
+    done = len(parse_verdicts(read_text(jpath(job_dir, "out"))))
+    return {"running": True, "job": spec.get("id") or os.path.basename(job_dir),
+            "phase": read_text(jpath(job_dir, "phase")) or "starting", "done": done,
+            "total": len(spec.get("entries", [])), "elapsedS": round(time.time() - spec.get("started", time.time()), 1),
+            **queue_state(job_dir)}
+
+
+def queue_state(job_dir):
+    """{"queuedS", "heldBy"} while the job waits for the heavy lock, else {}."""
+    if read_text(jpath(job_dir, "phase")) != "queued":
+        return {}
+    try:
+        q = json.loads(read_text(jpath(job_dir, "queued")))
+        return {"queuedS": round(time.time() - q["since"], 1), "heldBy": describe_holder(q["lock"])}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def bury_dead_job(job_dir, pid):
+    """The runner is gone and left no result: stop what it left behind and write the result a caller waits for."""
+    spec = load_spec(job_dir)
+    try:
+        os.killpg(pid, signal.SIGTERM)  # a mutate the dead runner left behind restores its file on TERM
+    except OSError:
+        pass
+    kill_pidfile_group(jpath(job_dir, "baseline.pid"))   # the baseline runs in its own session
+    stop_pidfile_group(jpath(job_dir, "mutate.pid"), kill_grace())   # so does mutate / mutbox: it restores its file on TERM, KILL after the grace
+    shutil.rmtree(jpath(job_dir, "copy"), True)          # the copy of a folder outside git, mutated file and all
+    bfile = jpath(job_dir, "before")
+    restored = True
+    if os.path.exists(bfile) and spec.get("dir"):
+        restored = read_text(bfile) == (git_status(spec["dir"], batch_files(spec.get("entries", []))) or "")
+    gone = worktree_state(spec.get("dir", ""), spec.get("wt")) in ("gone", "replaced")
+    cause = "job died: worktree gone, and its process is gone and left no result. last output: " if gone else "job died: its process is gone and left no result. last output: "
+    res = {"file": spec.get("batch", ""), "total": 0, "caught": 0, "survived": 0, "notRun": 0, "unresolved": 0, "survivors": [], "reused": 0,
+           "restored": restored, "exit": 2, "job": spec.get("id", ""), "shards": spec.get("shards", 1),
+           "shardsEffective": spec.get("shards", 1), "shardsNote": "", "timeoutS": None, "baselineS": None, "notRunLines": [], "unresolvedLines": [], "ranOn": None,
+           "problem": tail(cause + (read_text(jpath(job_dir, "err")) or read_text(jpath(job_dir, "out"))), 600)}
+    write_atomic(jpath(job_dir, "result.json"), json.dumps(res))
+    if spec.get("out"):      # the file the first session asked for says the job ended, and how
+        try:
+            os.makedirs(os.path.dirname(spec["out"]), exist_ok=True)
+            write_atomic(spec["out"], res["problem"] + "\n")
+        except OSError:
+            pass
+
+
+def wait_for(job_dir, max_wait):
+    deadline = time.monotonic() + max_wait
+    rpath = jpath(job_dir, "result.json")
+    next_note = 0.0      # a queued job's holder: said at once, then every queue_note_seconds()
+    while True:
+        text = read_text(rpath)
+        if text:
+            print(text.strip())
+            return json.loads(text)["exit"]
+        try:
+            pid = int(read_text(jpath(job_dir, "pid")) or 0)
+        except ValueError:
+            pid = 0
+        if pid and not alive(pid) and not read_text(rpath):
+            bury_dead_job(job_dir, pid)
+            continue
+        if time.monotonic() >= next_note:
+            q = queue_state(job_dir)
+            if q:
+                sys.stderr.write(f"mutate-job: queued {age_text(q['queuedS'])} for the heavy lock, held by {q['heldBy']}; `heavy-lock who` says more\n")
+                sys.stderr.flush()
+                next_note = time.monotonic() + queue_note_seconds()
+        if time.monotonic() >= deadline:
+            print(json.dumps(progress(job_dir)))
+            return 10
+        time.sleep(poll_seconds())
+
+
+def find_job(name):
+    d = os.path.join(jobs_root(), name)
+    return d if os.path.isfile(os.path.join(d, "job.json")) else None
+
+
+def purge_old():
+    root = jobs_root()
+    if not os.path.isdir(root):
+        return
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for name in os.listdir(root):
+        d = os.path.join(root, name)
+        if name.startswith("j-") and os.path.isdir(d) and os.path.getmtime(d) < cutoff:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+RUNNER_CMD = {"vitest": ["sh", "-c", "node_modules/.bin/vitest run"],       # give --cmd to run anything else
+              "jest": ["sh", "-c", "NODE_OPTIONS=--max-old-space-size=8192 node_modules/.bin/jest --runInBand"]}   # a large jest suite can need the heap; a higher cap costs a small one nothing
+
+
+def runner_cmd(directory):
+    """The test command for DIRECTORY from its package.json: vitest when it depends on vitest, else jest when it depends on jest,
+    else None. The directory's name says nothing, its package.json does."""
+    try:
+        with open(os.path.join(directory, "package.json")) as fh:
+            pkg = json.load(fh)
+        deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    for name in ("vitest", "jest"):
+        if name in deps:
+            return RUNNER_CMD[name]
+    return None
+
+
+def split_args(argv):
+    """(options before '--', command after it)."""
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], argv[i + 1:]
+    return argv, []
+
+
+def parse_options(argv, spec):
+    """spec: {flag: (name, type)}; returns ({name: value}, positionals) or raises ValueError."""
+    opts, pos, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in spec:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{a} needs a value")
+            name, typ = spec[a]
+            try:
+                opts[name] = typ(argv[i + 1])
+            except ValueError:
+                raise ValueError(f"{a}: bad value {argv[i + 1]!r}")
+            i += 2
+        elif a.startswith("-") and len(a) > 1:
+            raise ValueError(f"unknown option {a}")
+        else:
+            pos.append(a)
+            i += 1
+    return opts, pos
+
+
+def cmd_gate(argv):
+    argv, after = split_args(argv)
+    limits = "--limits" in argv        # a flag with no value: taken out before parse_options
+    link_env = "--link-env" in argv
+    cache = "--cache" in argv
+    argv = [a for a in argv if a not in ("--limits", "--link-env", "--cache")]
+    try:
+        o, pos = parse_options(argv, {"--cmd": ("cmd", str), "--dir": ("dir", str), "--shards": ("shards", int),
+                                      "--timeout": ("timeout", float), "--max-wait": ("max_wait", float),
+                                      "--job-cap": ("job_cap", float), "--out": ("out", str)})
+    except ValueError as e:
+        return usage_error(str(e))
+    if len(pos) != 1:
+        return usage_error("gate takes one BATCH.json")
+    if "cmd" in o and after:
+        return usage_error("gate needs the test command: either --cmd 'STRING' or -- CMD... (not both)")
+    cwd = os.path.abspath(o.get("dir") or os.getcwd())
+    batch = os.path.abspath(pos[0])
+    try:
+        entries = json.loads(read_text(batch) or "") if os.path.isfile(batch) else None
+    except ValueError:
+        entries = None
+    if entries is None and not os.path.isfile(batch):
+        return usage_error(f"{batch}: no such batch file")
+    if not isinstance(entries, list) or not entries:
+        return usage_error(f"{batch}: not a non-empty JSON list of mutations")
+    every_entry_has_its_own = all(isinstance(e, dict) and isinstance(e.get("cmd"), str) for e in entries)
+    if "cmd" in o:
+        cmd = ["sh", "-c", o["cmd"]]
+    elif after:
+        cmd = after
+    elif every_entry_has_its_own:      # no default command is needed
+        cmd = None
+    else:
+        cmd = runner_cmd(cwd)
+        if cmd is None:
+            return usage_error("gate needs the test command: --cmd 'STRING' or -- CMD..., or a --dir whose package.json depends on vitest or jest")
+    if not os.path.isdir(cwd):
+        return usage_error(f"--dir {cwd}: not a directory")
+    shards = o.get("shards", 1)
+    if shards < 1:
+        return usage_error("--shards must be at least 1")
+    cap_env = os.environ.get("MUTATE_JOB_CAP")
+    if cap_env:      # checked even when --job-cap wins: a malformed variable is not swallowed
+        try:
+            env_cap = float(cap_env)
+        except ValueError:
+            return usage_error(f"MUTATE_JOB_CAP={cap_env!r}: not a positive number of seconds")
+        if "job_cap" not in o:
+            o["job_cap"] = env_cap
+    if "job_cap" in o and not o["job_cap"] > 0:
+        return usage_error("the job cap (--job-cap, MUTATE_JOB_CAP) must be a positive number of seconds")
+    t = o.get("timeout")
+    if t is not None and not (math.isfinite(t) and t > 0):       # float() takes 'inf' and 'nan'; the whole-second rounding for the box cannot
+        return usage_error("--timeout wants a positive number of seconds")
+    purge_old()
+    job_id = f"j-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    job_dir = os.path.join(jobs_root(), job_id)
+    os.makedirs(job_dir, mode=0o700)  # job.json holds the test command
+    write_atomic(jpath(job_dir, "job.json"), json.dumps(
+        {"id": job_id, "batch": batch, "dir": cwd, "cmd": cmd, "shards": shards, "timeout": o.get("timeout"), "limits": limits, "link_env": link_env, "cache": cache, "job_cap": o.get("job_cap"),
+         "out": os.path.abspath(o["out"]) if o.get("out") else None,
+         "entries": entries, "started": time.time(), "wt": worktree_id(cwd)}))
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", job_dir], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    write_atomic(jpath(job_dir, "pid"), str(p.pid))
+    start = proc_start(p.pid)
+    if start:      # with the pid it names this runner, not a process that reused the pid (cancel and reap check it)
+        write_atomic(jpath(job_dir, "pidstart"), start)
+    return wait_for(job_dir, o.get("max_wait", DEFAULT_MAX_WAIT))
+
+
+def find_batch_job(batch):
+    """The newest job started for BATCH (a path), finished or not: how a second session finds the job of a round it never saw start."""
+    want, root, best = os.path.abspath(batch), jobs_root(), (None, -1.0)
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        d = os.path.join(root, name)
+        spec = load_spec(d) if name.startswith("j-") else {}
+        if spec.get("batch") == want and spec.get("started", 0) >= best[1]:
+            best = (d, spec.get("started", 0))
+    return best[0]
+
+
+def job_arg(argv, extra):
+    try:
+        o, pos = parse_options(argv, {**extra, "--batch": ("batch", str)})
+    except ValueError as e:
+        return None, None, usage_error(str(e))
+    if "batch" in o:
+        if pos:
+            return None, None, usage_error("takes a JOB id or --batch FILE, not both")
+        d = find_batch_job(o["batch"])
+        if not d:
+            return None, None, usage_error(f"no job for batch {os.path.abspath(o['batch'])} in {jobs_root()}")
+        return d, o, 0
+    if len(pos) != 1:
+        return None, None, usage_error("takes one JOB id (or --batch FILE)")
+    d = find_job(pos[0])
+    if not d:
+        return None, None, usage_error(f"{pos[0]}: no such job in {jobs_root()}")
+    return d, o, 0
+
+
+def cmd_wait(argv, no_wait=False):
+    d, o, err = job_arg(argv, {} if no_wait else {"--max-wait": ("max_wait", float)})
+    if d is None:
+        return err
+    return wait_for(d, 0 if no_wait else o.get("max_wait", DEFAULT_MAX_WAIT))
+
+
+def runner_is_ours(job_dir, pid):
+    """Is PID still this job's runner? Its kernel start time must match the one recorded at gate; a job from before that was recorded
+    is told by its command line, which names the job directory."""
+    start = read_text(jpath(job_dir, "pidstart")).strip()
+    if start:
+        return proc_start(pid) == start
+    return job_dir in read_text(f"/proc/{pid}/cmdline").split("\0")
+
+
+def cmd_cancel(argv):
+    d, _, err = job_arg(argv, {})
+    if d is None:
+        return err
+    if read_text(jpath(d, "result.json")):
+        sys.stderr.write("mutate-job: the job has already finished\n")
+        return 0
+    try:
+        pid = int(read_text(jpath(d, "pid")) or 0)
+        if pid <= 0:  # killpg(0) would signal the caller's own process group
+            raise ValueError("the job has not recorded its process yet; try again in a moment")
+        if not runner_is_ours(d, pid):
+            raise ValueError(f"pid {pid} is not this job's runner (it has ended, or the pid was reused)")
+        os.killpg(pid, signal.SIGTERM)
+    except (OSError, ValueError) as e:
+        return usage_error(f"could not stop the job: {e}")
+    return 0
+
+
+def cmd_reap(argv):
+    """Stop every unfinished job on this box whose worktree is gone or replaced; name a heavy-lock holder that is not a mutate-job and leave it."""
+    if argv:
+        return usage_error("reap takes no arguments")
+    root = jobs_root()
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        d = os.path.join(root, name)
+        spec = load_spec(d) if name.startswith("j-") else {}
+        if not spec or read_text(jpath(d, "result.json")) or time.time() - spec.get("started", time.time()) < reap_min_age():
+            continue
+        seen = worktree_state(spec.get("dir", ""), spec.get("wt"))
+        try:
+            pid = int(read_text(jpath(d, "pid")) or 0)
+        except ValueError:
+            pid = 0
+        if seen not in ("gone", "replaced") or pid <= 0:
+            continue
+        if not alive(pid):
+            bury_dead_job(d, pid)
+            print(f"{name}: its process was already dead; result written (worktree {seen})")
+        elif not runner_is_ours(d, pid):
+            print(f"{name}: skipped (pid reused)")
+        else:
+            write_atomic(jpath(d, "reaped"), seen)      # the job reads this when its TERM arrives, and says why it stopped
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:      # the runner ended between the look and the signal
+                bury_dead_job(d, pid)
+                print(f"{name}: its process was already dead; result written (worktree {seen})")
+                continue
+            print(f"reaped {name} (worktree {seen})")
+    path = heavy_lock_path()
+    if path and os.path.exists(path) and lock_pid(path, read_text("/proc/locks")) is not None:
+        who = describe_holder(path)
+        if not who.startswith("mutate-job"):
+            print(f"the heavy lock is held by {who}: not a mutate-job, left alone")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    sub, rest = argv[0], argv[1:]
+    if sub == "gate":
+        return cmd_gate(rest)
+    if sub == "wait":
+        return cmd_wait(rest)
+    if sub == "status":
+        return cmd_wait(rest, no_wait=True)
+    if sub == "cancel":
+        return cmd_cancel(rest)
+    if sub == "reap":
+        return cmd_reap(rest)
+    if sub == "where":
+        return cmd_where(rest)
+    if sub == "_run" and len(rest) == 1:
+        return run_job(rest[0])
+    return usage_error(f"unknown command {sub!r} (gate, wait, status, cancel, reap, where)")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

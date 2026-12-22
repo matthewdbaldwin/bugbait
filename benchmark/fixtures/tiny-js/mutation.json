@@ -1,0 +1,175 @@
+{
+ "schemaVersion": "1.0",
+ "thresholds": {
+  "high": 80,
+  "low": 60
+ },
+ "files": {
+  "lib.js": {
+   "language": "javascript",
+   "source": "function isEven(n) { return n % 2 === 0; }\nfunction clampMax(n, max) { return n > max ? max : n; }\nmodule.exports = { isEven, clampMax };\n",
+   "mutants": [
+    {
+     "id": "1",
+     "mutatorName": "x",
+     "replacement": "!==",
+     "status": "Killed",
+     "location": {
+      "start": {
+       "line": 1,
+       "column": 35
+      },
+      "end": {
+       "line": 1,
+       "column": 38
+      }
+     }
+    },
+    {
+     "id": "2",
+     "mutatorName": "x",
+     "replacement": "n * 2",
+     "status": "Killed",
+     "location": {
+      "start": {
+       "line": 1,
+       "column": 29
+      },
+      "end": {
+       "line": 1,
+       "column": 34
+      }
+     }
+    },
+    {
+     "id": "3",
+     "mutatorName": "x",
+     "replacement": ">=",
+     "status": "Survived",
+     "location": {
+      "start": {
+       "line": 2,
+       "column": 38
+      },
+      "end": {
+       "line": 2,
+       "column": 39
+      }
+     }
+    },
+    {
+     "id": "4",
+     "mutatorName": "x",
+     "replacement": "n",
+     "status": "Killed",
+     "location": {
+      "start": {
+       "line": 2,
+       "column": 40
+      },
+      "end": {
+       "line": 2,
+       "column": 43
+      }
+     }
+    },
+    {
+     "id": "5",
+     "mutatorName": "x",
+     "replacement": "? max : max",
+     "status": "Survived",
+     "location": {
+      "start": {
+       "line": 2,
+       "column": 44
+      },
+      "end": {
+       "line": 2,
+       "column": 53
+      }
+     }
+    },
+    {
+     "id": "6",
+     "mutatorName": "x",
+     "replacement": "{}",
+     "status": "Survived",
+     "location": {
+      "start": {
+       "line": 1,
+       "column": 20
+      },
+      "end": {
+       "line": 1,
+       "column": 43
+      }
+     }
+    },
+    {
+     "id": "7",
+     "mutatorName": "x",
+     "replacement": "false",
+     "status": "Timeout",
+     "location": {
+      "start": {
+       "line": 2,
+       "column": 36
+      },
+      "end": {
+       "line": 2,
+       "column": 43
+      }
+     }
+    },
+    {
+     "id": "8",
+     "mutatorName": "x",
+     "replacement": "n > max",
+     "status": "Survived",
+     "location": {
+      "start": {
+       "line": 2,
+       "column": 36
+      },
+      "end": {
+       "line": 2,
+       "column": 43
+      }
+     }
+    },
+    {
+     "id": "9",
+     "mutatorName": "x",
+     "replacement": "",
+     "status": "CompileError",
+     "location": {
+      "start": {
+       "line": 1,
+       "column": 35
+      },
+      "end": {
+       "line": 1,
+       "column": 40
+      }
+     }
+    },
+    {
+     "id": "10",
+     "mutatorName": "x",
+     "replacement": "n : max",
+     "status": "NoCoverage",
+     "location": {
+      "start": {
+       "line": 2,
+       "column": 46
+      },
+      "end": {
+       "line": 2,
+       "column": 53
+      }
+     }
+    }
+   ]
+  }
+ }
+}

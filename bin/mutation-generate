@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""mutation-generate FILE... [--base REF | --diff FILE] [--max N] [--out BATCH.json]: see bugbait/generate.py."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))   # a checkout: the repo root, for bugbait/
+from bugbait import generate  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(generate.main())

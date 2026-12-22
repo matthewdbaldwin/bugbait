@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""bugbait revert [--tests REGEX] BASE -- CMD...   Do the tests of this change fail without it?
+bugbait prove [--json] [--timeout SECS] [--test PATH] FILE OLD NEW -- CMD...   Does this test kill this mutant?
+bugbait scan [OPTIONS] [PATH...] -- CMD...   Mutation-test every Python source file in the repo; the next run judges only what changed.
+
+Makes a throwaway copy of the working tree, keeps the changed tests, puts every other changed file back to how it
+was at BASE, and runs CMD there. Your own files are never edited.
+
+  CAUGHT      (exit 0) CMD passes on the current tree and fails on the old source: a test needs the change.
+  SURVIVED    (exit 1) CMD passes on the old source too: no test in CMD notices the change.
+  LOAD-ERROR  (exit 2) on the old source CMD broke while loading (a syntax or import error) with no assertion
+              failure in its output, so the run says nothing about the tests.
+  exit 2 also: a red baseline (CMD fails on the current tree), CMD could not run, or a usage problem.
+
+  bugbait revert origin/main -- npx jest
+  bugbait revert main -- python3 -m unittest -q test_calc
+  bugbait revert --tests '^spec/' main -- bundle exec rspec
+
+"BASE" means the commit where this branch left BASE (the merge base), so what BASE gained since then is not part
+of the change. Committed, uncommitted and untracked files all count. A test file is a path under a
+tests/test/__tests__/spec directory, or one named conftest.py, test_*, *_test.*, *.test.* or *.spec.*; --tests REGEX replaces
+that rule (searched in the path from the repo root). CMD runs from the same subdirectory you are in.
+
+Env files (.env, .env.*, *.env, .envrc) that are ignored or untracked are left out of the copy; --link-env (after
+--tests REGEX, if you give one) puts them in.
+
+Limits: other ignored files (node_modules, build output) are linked into the copy, not rebuilt, so a CMD that tests
+built files needs to build them itself; a CMD or an installed package that points back at your tree by absolute
+path tests the new source, not the old. A change to a submodule is refused.
+"""
+import contextlib, importlib.machinery, importlib.util, io, json, os, tempfile, re, shutil, signal, sys
+import fnmatch, hashlib, math, subprocess, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))   # a checkout: the repo root, for bugbait/
+
+PROVE_DOC = """
+bugbait prove: is a candidate test worth keeping? It is PROVEN when it passes on the original source and fails with
+the mutant (FILE with OLD replaced by NEW, as in a mutate batch entry). CMD is the command that runs the test
+(for example `python3 -m unittest -q test_calc`); with --test PATH the file PATH is checked to exist and added as the
+last argument of CMD. FILE is put back byte for byte afterwards, on an error, a timeout or Ctrl-C too.
+
+  PROVEN                                       exit 0   passes on the original, fails with the mutant
+  NOT PROVEN: fails on the original            exit 10  the test is wrong or flaky; the mutant was never applied
+  NOT PROVEN: passes with the mutant           exit 11  the test does not kill this mutant
+  NOT PROVEN: the mutant did not apply         exit 12  OLD is absent from FILE, occurs more than once, or FILE cannot be read
+  NOT PROVEN: timeout                          exit 13  a run was killed by --timeout
+  NOT PROVEN: the candidate test is missing or cannot run
+                                               exit 14  the --test file is absent, or CMD could not start
+  NOT PROVEN: the mutant does not compile      exit 15  mutate --check says the change does not parse; nothing ran
+  exit 2: a usage problem or a crash (nothing was proven); exit 3: FILE could not be restored (the message names the saved copy).
+
+--json prints one line instead, for the six outcomes above: {"proven", "outcome", "exit", "reason", "file", "warnings"}.
+Usage errors, a crash and a restore failure print text on stderr and no JSON. --timeout SECS limits each run, and kills the
+whole process group; without it a signal still restores FILE but the test's child may keep running, so pass --timeout.
+A PROVEN whose mutant run says it failed to load (SyntaxError, ImportError, ...) prints `WARN: mutant fails to load` (and
+lists it under "warnings"): the test failed, but perhaps not on an assertion. The exit stays 0.
+
+  bugbait prove calc.py 'a + b' 'a - b' -- python3 -m unittest -q test_calc
+  bugbait prove --test tests/test_calc.py --json calc.py 'a + b' 'a - b' -- python3 -m unittest -q
+"""
+PROVE_USAGE = "bugbait: usage: bugbait prove [--json] [--timeout SECS] [--test PATH] FILE OLD NEW -- CMD...   (bugbait --help)\n"
+# outcome -> (exit code, the words after "NOT PROVEN: ")
+PROVE_OUTCOMES = {
+    "proven": (0, None),
+    "fails-on-original": (10, "fails on the original (the test is wrong or flaky)"),
+    "passes-with-mutant": (11, "passes with the mutant (the test does not kill it)"),
+    "mutant-not-applied": (12, "the mutant did not apply"),
+    "timeout": (13, "timeout"),
+    "test-unrunnable": (14, "the candidate test is missing or cannot run"),
+    "mutant-does-not-compile": (15, "the mutant does not compile"),
+}
+# Words in the mutant run's output that say it broke loading rather than an assertion.
+LOAD_WORDS = re.compile(r"SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|Cannot find module"
+                        r"|error collecting|Failed to import|error TS\d+")
+
+
+DEFAULT_TESTS = (r"(^|/)(tests?|__tests__|specs?)/|(^|/)test_[^/]*$|(^|/)[^/]*_test\.[^/]*$"
+                 r"|(^|/)[^/]*\.(test|spec)\.[^/]*$|(^|/)conftest\.py$")
+LOAD_ERROR = re.compile(r"SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|Cannot find module"
+                        r"|Unexpected token|Unexpected identifier|Unexpected end of|Failed to import"
+                        r"|error TS\d+|cannot find symbol|error\[E\d+\]"
+                        r"|Transform failed|Failed to parse source|Expected [^\n]* but found")
+# A bare "Expected" is jest/vitest's assertion text; esbuild's syntax errors say `Expected ")" but found "}"`.
+ASSERTION = re.compile(r"AssertionError|failures=\d|Expected\b(?![^\n]*\bbut found\b)|^E\s+assert\b|✕", re.M)
+USAGE = "bugbait: usage: bugbait revert [--tests REGEX] [--link-env] BASE -- CMD...   (bugbait --help)\n"
+
+
+class Stop(Exception):
+    """Nothing could be tested; the message says why (exit 2)."""
+
+
+def _load_mutate():
+    """bin/mutate beside this file, as a module: it has the tree snapshot and the throwaway copy."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutate")
+    loader = importlib.machinery.SourceFileLoader("bugbait_mutate", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def changes(m, top, base, rev):
+    """[(status, path)]: what differs between BASE and the tree (the snapshot REV plus the untracked files)."""
+    d = m._git(["diff", "--raw", "-z", "--no-renames", "--no-ext-diff", base, rev, "--"], cwd=top)
+    u = m._git(["ls-files", "-z", "--others", "--exclude-standard"], cwd=top)
+    if d.returncode or u.returncode:
+        raise Stop("cannot list the change: " + os.fsdecode(d.stderr or u.stderr).strip()[:200])
+    fields = d.stdout.split(b"\0")[:-1]
+    found = []
+    for meta, name in zip(fields[0::2], fields[1::2]):
+        old_mode, new_mode, _, _, status = meta.decode()[1:].split()
+        found.append(("submodule" if "160000" in (old_mode, new_mode) else status, os.fsdecode(name)))
+    return found + [("A", os.fsdecode(p)) for p in u.stdout.split(b"\0") if p]
+
+
+def make_old(m, copy, base, source):
+    """In COPY, put each (status, path) of SOURCE back to how it was at BASE."""
+    for status, path in source:     # removals first, so an old file can take the place of a new directory
+        if status != "A":
+            continue
+        full = os.path.join(copy, path.rstrip("/"))
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full)
+        elif os.path.lexists(full):
+            os.remove(full)
+        parent = os.path.dirname(full)
+        while parent != copy and os.path.isdir(parent) and not os.listdir(parent):
+            os.rmdir(parent)
+            parent = os.path.dirname(parent)
+    back = [path for status, path in source if status != "A"]
+    if back:
+        r = m._git(["--literal-pathspecs", "checkout", "-q", base, "--", *back], cwd=copy)
+        if r.returncode:
+            raise Stop("cannot put the old source back: " + os.fsdecode(r.stderr).strip()[:200])
+
+
+def run_in_copy(m, top, rev, here, cmd, prepare=None):
+    with m.throwaway_copy(top, rev) as (copy, why):
+        if why:
+            raise Stop("could not make the copy: " + why)
+        if prepare:
+            prepare(copy)
+        where = os.path.join(copy, os.path.relpath(here, top))
+        os.makedirs(where, exist_ok=True)
+        try:
+            os.chdir(where)
+            res = m._run(cmd)
+        finally:
+            os.chdir(here)
+    if res.returncode in m.CANNOT_RUN:
+        raise Stop(f"CMD could not run (exit {res.returncode}): {res.stdout.strip()[-300:]}")
+    return res
+
+
+def revert(base, is_test, cmd, link_env):
+    m = _load_mutate()
+    m._link_env[0] = link_env
+    here = os.getcwd()
+    r = m._git(["rev-parse", "--show-toplevel"])
+    if r.returncode:
+        raise Stop("not in a git working tree")
+    top = os.fsdecode(r.stdout).strip("\n")
+    mb = m._git(["merge-base", base, "HEAD"], cwd=top)
+    if mb.returncode:
+        raise Stop(f"no common commit of HEAD and {base!r} (unknown BASE, or a shallow clone)")
+    mb = mb.stdout.decode().strip()
+    if m._unmerged(top):
+        raise Stop("the tree has an unfinished merge")
+    links = m._outside_node_modules(top)
+    if links:
+        raise Stop("node_modules links out of the working tree, so CMD would run another checkout's libraries: " + "; ".join(links))
+    rev, why = m._snapshot(top)
+    if why:
+        raise Stop("could not snapshot the tree: " + why)
+    found = changes(m, top, mb, rev)
+    source = [(status, path) for status, path in found if not is_test(path)]
+    if not source:
+        raise Stop(f"nothing to revert: no file outside the tests differs from {base}")
+    subs = [path for status, path in source if status == "submodule"]
+    if subs:
+        raise Stop("the change moves a submodule, which cannot be put back here: " + ", ".join(subs))
+    # A git hook exports GIT_DIR, GIT_INDEX_FILE and the like, which would send git in a copy back to the real tree.
+    for name in m._git(["rev-parse", "--local-env-vars"]).stdout.decode().split():
+        os.environ.pop(name, None)
+
+    now = run_in_copy(m, top, rev, here, cmd)
+    if now.returncode:
+        print(tail(now))
+        raise Stop(f"baseline red (exit {now.returncode}): CMD fails on the current tree, so a failure on the old source says nothing")
+    old = run_in_copy(m, top, rev, here, cmd, lambda copy: make_old(m, copy, mb, source))
+    if old.stdout.strip():
+        print(tail(old))
+    what = f"{len(source)} source file{'' if len(source) == 1 else 's'} at {mb[:12]}"
+    if not old.returncode:
+        print(f"SURVIVED: CMD passes with {what}"); return 1
+    if LOAD_ERROR.search(old.stdout) and not ASSERTION.search(old.stdout):
+        print(f"LOAD-ERROR: CMD could not load with {what} (exit {old.returncode}); this says nothing about the tests"); return 2
+    print(f"CAUGHT: CMD fails with {what} (exit {old.returncode})"); return 0
+
+
+def compiles(m, file_, old, new):
+    """False only when mutate --check says the change does not parse (Python or JS/TS); no verdict means True."""
+    with tempfile.TemporaryDirectory() as d:
+        batch = os.path.join(d, "batch.json")
+        with open(batch, "w") as fh:
+            json.dump([{"file": file_, "old": old, "new": new}], fh)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            m.check(batch)
+    for line in out.getvalue().splitlines():     # "1/1 BAD <file>: <old repr> (<reason>)": judge the reason, not the echoed OLD
+        at = line.find(repr(old))
+        if line.startswith("1/1 BAD ") and at >= 0 and line[at + len(repr(old)):].startswith(" (the change does not parse"):
+            return False
+    return True
+
+
+def prove(file_, old, new, cmd, test=None, timeout=None, warnings=None):
+    """Run CMD on the original FILE (must pass), then with OLD replaced by NEW (must fail). Returns (outcome, detail, output).
+    mutate's apply_and_run does the swap and the restore, including when a signal arrives mid-run."""
+    m = _load_mutate()
+    warnings = [] if warnings is None else warnings
+    if timeout is not None:
+        m._timeout[0] = timeout
+    if test is not None:
+        if not os.path.isfile(test):
+            return "test-unrunnable", f"{test} does not exist", ""
+        cmd = [*cmd, test]
+    prepared = m._prepare(file_, old, new, False)
+    if isinstance(prepared, str):
+        return "mutant-not-applied", prepared.removeprefix("mutate: "), ""
+    if not compiles(m, file_, old, new):
+        return "mutant-does-not-compile", f"mutate --check says the change to {file_} does not parse", ""
+    here = m._run(cmd)
+    if getattr(here, "killed", False):
+        return "timeout", f"the run on the original was killed after {timeout:g}s", tail(here)
+    if here.returncode in m.CANNOT_RUN:
+        return "test-unrunnable", f"CMD could not run (exit {here.returncode})", tail(here)
+    if here.returncode:
+        return "fails-on-original", f"CMD exits {here.returncode} on the unchanged {file_}", tail(here)
+    kind, out = m.apply_and_run(file_, old, new, False, cmd)
+    if kind == "norestore":
+        raise m.NoRestore(out)
+    if kind == "usage":
+        return "mutant-not-applied", out.removeprefix("mutate: "), ""
+    if getattr(out, "killed", False):
+        return "timeout", f"the run with the mutant was killed after {timeout:g}s", tail(out)
+    if out.returncode in m.CANNOT_RUN:
+        return "test-unrunnable", f"CMD could not run (exit {out.returncode})", tail(out)
+    if not out.returncode:
+        return "passes-with-mutant", f"CMD exits 0 with the change in {file_}", tail(out)
+    if LOAD_WORDS.search(out.stdout):
+        warnings.append("mutant fails to load, not an assertion: " + LOAD_WORDS.search(out.stdout).group(0))
+    return "proven", f"CMD passes on the original and exits {out.returncode} with the change in {file_}", tail(out)
+
+
+def prove_main(args):
+    """bugbait prove ARGS (after the word `prove`)."""
+    cut = args.index("--") if "--" in args else len(args)
+    head, cmd = args[:cut], args[cut + 1:]
+    as_json, timeout, test = False, None, None
+    while head and head[0].startswith("-"):
+        if head[0] == "--json":
+            as_json, head = True, head[1:]
+        elif head[0] in ("--timeout", "--test") and len(head) > 1:
+            if head[0] == "--test":
+                test = head[1]
+            else:
+                try:
+                    timeout = float(head[1])
+                    if not timeout > 0 or timeout == float("inf"):
+                        raise ValueError
+                except ValueError:
+                    sys.stderr.write("bugbait: --timeout wants a positive number of seconds\n"); return 2
+            head = head[2:]
+        else:
+            sys.stderr.write(PROVE_USAGE); return 2
+    if len(head) != 3 or not cmd:
+        sys.stderr.write(PROVE_USAGE); return 2
+    file_, old, new = head
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):      # mutate's handler restores the file, then exits 130
+            signal.signal(sig, _load_mutate()._on_signal)
+        warnings = []
+        outcome, detail, output = prove(file_, old, new, cmd, test, timeout, warnings)
+    except Stop as e:
+        sys.stderr.write(f"bugbait: {e}\n"); return 2
+    except Exception as e:
+        if type(e).__name__ == "NoRestore":
+            sys.stderr.write(f"bugbait: {e}\n"); return 3
+        sys.stderr.write(f"bugbait: crashed ({type(e).__name__}: {e}); nothing was proven\n"); return 2
+    code, words = PROVE_OUTCOMES[outcome]
+    reason = "PROVEN" if words is None else f"NOT PROVEN: {words}"
+    if detail:
+        reason += f" ({detail})"
+    if as_json:
+        print(json.dumps({"proven": outcome == "proven", "outcome": outcome, "exit": code, "reason": reason, "file": file_, "warnings": warnings}))
+    else:
+        if output:
+            print(output)
+        print(reason + f"; {file_} restored" if outcome not in ("mutant-not-applied", "test-unrunnable", "mutant-does-not-compile") else reason)
+        for w in warnings:
+            print("WARN: " + w)
+    return code
+
+
+def tail(res):
+    return "\n".join(res.stdout.strip().splitlines()[-12:])
+
+
+SCAN_DOC = """
+bugbait scan [--json] [--cache DIR] [--fresh] [--extra BATCH.json] [--exclude GLOB]... [--max N [--seed S]] [--timeout SECS]
+             [--isolate] [PATH...] -- CMD...
+
+One command over a whole repo: every Python source file (tracked, or untracked and not ignored; test files, conftest.py and
+test configuration are not source) gets the mutants `mutation-generate` writes for it, plus the entries of --extra for that
+file (a batch of your own or a model's drafts; its files need not be Python), and `mutate --batch` judges them with CMD, run
+from where you are. PATH (files or directories) narrows the set. A red CMD on the unchanged tree is exit 2 and nothing is judged.
+
+Each judged file is recorded as `files/KEY.json` in the verdict cache (default: `bugbait-verdicts` in the repository's git
+directory, the one `mutate-job --cache` uses; --cache DIR or MUTATE_VERDICT_CACHE=DIR name another), where KEY is a hash of:
+the file's bytes and path, the tests (every test file and runner configuration in the tree, as mutate's verdict cache hashes them),
+CMD and the directory it runs from, this file's --extra entries, --max and --seed, and the tool (the bytes of bin/bugbait,
+bin/mutate and every .py file of the bugbait package).
+The next run skips a file whose KEY has a record and prints what was recorded; a changed file, test, CMD or tool gives a new KEY
+and the file is judged again (its mutants' verdicts are looked up in the same cache). Not in the KEY: another source file the
+tests also run, the environment, --timeout. --fresh judges every file again and reads no stored mutant verdict either (the new
+records are still written). A file whose run did not finish cleanly (a mutant not run, killed by the timeout or flaky) or whose
+bytes changed during the scan is not recorded. Leave unparseable files and
+untracked trees git does not ignore (a venv, a build directory) out with --exclude GLOB.
+
+BUGBAIT_SCAN_MUTATE="CMD ARGS" runs another program in place of bin/mutate (for tests only); scan says so on stderr when it is set.
+
+Output: one line per file ("FILE: judged N mutants: X caught, Y survived" or "FILE: unchanged (recorded ...)"), each survivor
+under it, a summary with the wall time. --json prints one line instead: {"files": [{"file", "status": "judged"|"unchanged"|
+"empty"|"problem", "mutants", "caught", "survived", "survivors", "seconds"}], "judged", "skipped", "mutants", "caught",
+"survived", "survivors", "problems", "baselineS", "judgedS", "wallS", "cache", "exit"}. A NO-COVERAGE mutant counts as survived.
+Exit 0 every mutant caught, 1 a survivor, 2 a problem (a red baseline, a file that could not be judged, usage).
+
+  bugbait scan -- python3 -m pytest -q -x
+  bugbait scan --exclude 'docs/*' src -- python3 -m unittest -q
+"""
+SCAN_USAGE = "bugbait: usage: bugbait scan [OPTIONS] [PATH...] -- CMD...   (bugbait --help)\n"
+SCAN_VERSION = "1"      # bump when what a record means changes
+
+
+def _tool_id(m):
+    """A hash of the code that decides what is judged and how: this script, mutate and every module of the bugbait package."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    from bugbait import generate
+    digest = hashlib.sha256(SCAN_VERSION.encode())
+    package = os.path.dirname(os.path.realpath(generate.__file__))
+    code = sorted(os.path.join(package, n) for n in os.listdir(package) if n.endswith(".py"))
+    for path in (os.path.join(here, "bugbait"), os.path.join(here, "mutate"), *code):
+        with open(path, "rb") as fh:
+            digest.update(hashlib.sha256(fh.read()).digest())
+    return digest.hexdigest()
+
+
+def _scan_files(m, top, paths, excludes):
+    """[(relative path, absolute path)] of the source files under PATHS (default the whole tree), sorted."""
+    from bugbait import generate
+    listed = m._git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=top)
+    if listed.returncode:
+        raise Stop("git could not list the files")
+    roots = [os.path.realpath(p) for p in paths] or [os.path.realpath(top)]
+    found = []
+    for rel in sorted(set(os.fsdecode(listed.stdout).split("\0")) - {""}):
+        full = os.path.join(top, rel)
+        real = os.path.realpath(full)
+        if not any(real == r or real.startswith(r + os.sep) for r in roots):
+            continue
+        if m._is_test_path(rel) or any(fnmatch.fnmatch(rel, g) for g in excludes):
+            continue
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        try:
+            with open(full, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if generate.is_python(full, data):
+            found.append((rel, full))
+    return found
+
+
+def _entries(generate, full, data, cap, seed):
+    """The generated mutants of one file that compile (a seeded sample of CAP when given)."""
+    cands = generate.candidates(full, data)
+    entries = [e for e, _ in cands]
+    if cap is None:
+        return [e for e, ok in cands if ok()]
+    ok = {id(e): c for e, c in cands}
+    return generate.sample(entries, cap, seed, lambda e: ok[id(e)]())
+
+
+_LINE = re.compile(r"\d+/\d+ (CAUGHT|SURVIVED|NO-COVERAGE|NOT-RUN|FLAKY|UNRESOLVED) (.*)\Z")
+
+
+def _read_record(path):
+    """The record at PATH, or None when it is missing, unreadable or not of the shape _write_json stores."""
+    try:
+        with open(path) as fh:
+            got = json.load(fh)
+        counts = [got[k] for k in ("mutants", "caught", "survived")]
+        if not all(type(n) is int and n >= 0 for n in counts) or got["caught"] + got["survived"] != got["mutants"]:
+            return None
+        if not isinstance(got["survivors"], list) or len(got["survivors"]) != got["survived"]:
+            return None
+        if not all(isinstance(x, dict) and isinstance(x.get("kind"), str) and isinstance(x.get("line"), str) for x in got["survivors"]):
+            return None
+        return {k: got[k] for k in ("mutants", "caught", "survived", "survivors")}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def _write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(value, fh)
+    os.replace(tmp, path)
+
+
+def scan_main(argv):
+    import argparse
+    from bugbait import generate
+    cut = argv.index("--") if "--" in argv else len(argv)
+    head, cmd = argv[:cut], argv[cut + 1:]
+    ap = argparse.ArgumentParser(prog="bugbait scan", add_help=False)
+    ap.add_argument("paths", nargs="*")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--cache")
+    ap.add_argument("--fresh", action="store_true")
+    ap.add_argument("--extra")
+    ap.add_argument("--exclude", action="append", default=[])
+    ap.add_argument("--max", type=int)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--timeout", type=int)
+    ap.add_argument("--isolate", action="store_true")
+    try:
+        args = ap.parse_args(head)
+    except SystemExit:
+        sys.stderr.write(SCAN_USAGE); return 2
+    if not cmd or (args.max is not None and args.max < 1) or (args.timeout is not None and args.timeout < 1):
+        sys.stderr.write(SCAN_USAGE); return 2
+    started = time.monotonic()
+    m = _load_mutate()
+    tree = m._test_tree_digest()
+    if not tree:
+        raise Stop("not inside a git working tree: nothing to say which files changed")
+    top, tests = tree
+    here = os.path.dirname(os.path.realpath(__file__))
+    common = os.fsdecode(m._git(["rev-parse", "--git-common-dir"], cwd=top).stdout.strip())
+    cache = args.cache or os.environ.get("MUTATE_VERDICT_CACHE") or os.path.join(os.path.realpath(os.path.join(top, common)), "bugbait-verdicts")
+    tool = _tool_id(m)
+    extra = {}
+    if args.extra:
+        try:
+            with open(args.extra) as fh:
+                listed = json.load(fh)
+            assert isinstance(listed, list) and all(isinstance(e, dict) and isinstance(e.get("file"), str) for e in listed)
+        except (OSError, ValueError, AssertionError) as e:
+            raise Stop(f"--extra {args.extra}: not a readable batch ({type(e).__name__})")
+        for e in listed:
+            real = os.path.realpath(e["file"])
+            if os.path.commonpath([real, os.path.realpath(top)]) != os.path.realpath(top):
+                raise Stop(f"--extra: {e['file']} is outside the repository")
+            extra.setdefault(real, []).append({**e, "file": real})
+    where = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(top))     # CMD runs from here
+    files = _scan_files(m, top, args.paths, args.exclude)
+    known = {os.path.realpath(full) for _, full in files}
+    for real in sorted(set(extra) - known):
+        files.append((os.path.relpath(real, os.path.realpath(top)), real))
+    files.sort()
+    plan, todo = [], False
+    for rel, full in files:
+        try:
+            with open(full, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        mine = extra.get(os.path.realpath(full), [])
+        digest = hashlib.sha256(data).hexdigest()
+        key = hashlib.sha256(json.dumps([SCAN_VERSION, tool, rel, digest, tests, cmd, where, mine,
+                                         args.max, args.seed]).encode()).hexdigest()
+        record = os.path.join(cache, "files", key + ".json")
+        old = None
+        if not args.fresh:
+            old = _read_record(record)
+        plan.append((rel, full, data, mine, record, old, digest))
+        todo = todo or old is None
+    out = {"files": [], "judged": 0, "skipped": 0, "mutants": 0, "caught": 0, "survived": 0, "survivors": [], "problems": [],
+           "baselineS": 0.0, "judgedS": 0.0, "cache": cache}
+    say = (lambda *_: None) if args.json else (lambda text: print(text, flush=True))
+    baseline = None
+    if todo:
+        t0 = time.monotonic()
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        out["baselineS"] = round(time.monotonic() - t0, 2)
+        if res.returncode:
+            raise Stop(f"the test command fails on the unchanged tree (exit {res.returncode}); nothing was judged\n"
+                       + "\n".join((res.stdout + res.stderr).strip().splitlines()[-8:]))
+        baseline = out["baselineS"]
+    limit = args.timeout or max(20, math.ceil(4 * (baseline or 0)))
+    fresh = tempfile.mkdtemp(prefix="bugbait-scan-fresh-") if args.fresh else None    # --fresh: no mutant verdict is read back either
+    env = {**os.environ, "MUTATE_VERDICT_CACHE": fresh or cache}
+    try:
+        return _judge(args, plan, out, say, cmd, limit, env, generate, started)
+    finally:
+        if fresh:
+            shutil.rmtree(fresh, ignore_errors=True)
+
+
+def _judge(args, plan, out, say, cmd, limit, env, generate, started):
+    here = os.path.dirname(os.path.realpath(__file__))
+    mutate = os.environ.get("BUGBAIT_SCAN_MUTATE", "").split() or [sys.executable, os.path.join(here, "mutate")]
+    if os.environ.get("BUGBAIT_SCAN_MUTATE"):
+        sys.stderr.write("bugbait: BUGBAIT_SCAN_MUTATE is set (tests only): running it in place of bin/mutate\n")
+    for rel, full, data, mine, record, old, digest in plan:
+        item = {"file": rel, "status": "judged", "mutants": 0, "caught": 0, "survived": 0, "survivors": [], "seconds": 0.0}
+        if old is not None:
+            item.update(status="unchanged", **{k: old[k] for k in ("mutants", "caught", "survived", "survivors")})
+            out["skipped"] += 1
+            say(f"{rel}: unchanged (recorded {item['mutants']} mutants: {item['caught']} caught, {item['survived']} survived)")
+        else:
+            try:
+                entries = ([] if not generate.is_python(full, data) else _entries(generate, full, data, args.max, args.seed)) + mine
+            except generate.SourceError as e:
+                item.update(status="problem", reason=str(e))
+                out["problems"].append(f"{rel}: {e}")
+                say(f"{rel}: cannot be mutated ({e})")
+                out["files"].append(item); continue
+            if not entries:
+                item["status"] = "empty"
+                _write_json(record, {k: item[k] for k in ("mutants", "caught", "survived", "survivors")})
+                say(f"{rel}: no mutants")
+                out["files"].append(item); continue
+            with tempfile.TemporaryDirectory(prefix="bugbait-scan-") as d:
+                batch = os.path.join(d, "batch.json")
+                with open(batch, "w") as fh:
+                    json.dump([{**e, "file": full} for e in entries], fh)
+                t0 = time.monotonic()
+                run = subprocess.run([*mutate, "--timeout", str(limit),
+                                      *(["--isolate"] if args.isolate else []), "--batch", batch, "--", *cmd],
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+                item["seconds"] = round(time.monotonic() - t0, 2)
+            verdicts = [g.groups() for g in map(_LINE.match, run.stdout.splitlines()) if g]
+            clean = run.returncode in (0, 1) and len(verdicts) == len(entries) and all(k in ("CAUGHT", "SURVIVED", "NO-COVERAGE") for k, _ in verdicts)
+            item["mutants"] = sum(1 for k, _ in verdicts if k in ("CAUGHT", "SURVIVED", "NO-COVERAGE"))
+            item["caught"] = sum(1 for k, _ in verdicts if k == "CAUGHT")
+            item["survivors"] = [{"kind": k, "line": re.sub(r" \(cached\)\Z", "", rest)} for k, rest in verdicts if k in ("SURVIVED", "NO-COVERAGE")]
+            item["survived"] = len(item["survivors"])
+            try:
+                with open(full, "rb") as fh:
+                    moved = hashlib.sha256(fh.read()).hexdigest() != digest
+            except OSError:
+                moved = True
+            if clean and moved:
+                item["status"] = "problem"
+                out["problems"].append(f"{rel}: changed during the scan; not recorded")
+                say(f"{rel}: NOT RECORDED, changed during the scan")
+            elif clean:
+                _write_json(record, {k: item[k] for k in ("mutants", "caught", "survived", "survivors")})
+                say(f"{rel}: judged {item['mutants']} mutants: {item['caught']} caught, {item['survived']} survived ({item['seconds']}s)")
+            else:
+                item["status"] = "problem"
+                why = f"mutate exited {run.returncode}; " + "; ".join((run.stderr.strip() or run.stdout.strip()).splitlines()[-1:])
+                out["problems"].append(f"{rel}: {why}")
+                say(f"{rel}: NOT RECORDED, {why}")
+            out["judged"] += 1
+            out["judgedS"] = round(out["judgedS"] + item["seconds"], 2)
+        for s in item["survivors"]:
+            out["survivors"].append({"file": rel, **s})
+            say(f"  {s['kind']} {s['line']}")
+        for k in ("mutants", "caught", "survived"):
+            out[k] += item[k]
+        out["files"].append(item)
+    out["wallS"] = round(time.monotonic() - started, 2)
+    out["exit"] = 2 if out["problems"] else 1 if out["survived"] else 0
+    if args.json:
+        print(json.dumps(out))
+    else:
+        print(f"scan: {len(out['files'])} files, {out['judged']} judged, {out['skipped']} unchanged, {out['mutants']} mutants, "
+              f"{out['caught']} caught, {out['survived']} survived, {len(out['problems'])} problems; {out['wallS']}s")
+    return out["exit"]
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]) or (argv[:1] == ["revert"] and argv[1:2] in (["-h"], ["--help"])):
+        print(__doc__.rstrip() + "\n" + PROVE_DOC.rstrip() + "\n" + SCAN_DOC.rstrip()); return 0
+    if argv[:1] == ["scan"]:
+        if argv[1:2] in (["-h"], ["--help"]):
+            print(SCAN_DOC.strip()); return 0
+        try:
+            return scan_main(argv[1:])
+        except Stop as e:
+            sys.stderr.write(f"bugbait: {e}\n")
+        except Exception as e:
+            sys.stderr.write(f"bugbait: crashed ({type(e).__name__}: {e}); nothing was judged\n")
+        return 2
+    if argv[:1] == ["prove"]:
+        if argv[1:2] in (["-h"], ["--help"]):
+            print(PROVE_DOC.strip()); return 0
+        return prove_main(argv[1:])
+    cut = argv.index("--") if "--" in argv else len(argv)
+    head, cmd = argv[:cut], argv[cut + 1:]
+    tests = DEFAULT_TESTS
+    if head[:2] == ["revert", "--tests"] and len(head) > 2:
+        tests, head = head[2], ["revert", *head[3:]]
+    link_env = head[:2] == ["revert", "--link-env"]
+    if link_env:
+        head = ["revert", *head[2:]]
+    if len(head) != 2 or head[0] != "revert" or head[1].startswith("-") or not cmd:
+        sys.stderr.write(USAGE); return 2
+    try:
+        is_test = re.compile(tests).search
+        for sig in (signal.SIGTERM, signal.SIGHUP):       # leave through the finally blocks, which remove the copy
+            signal.signal(sig, lambda *_: sys.exit(130))
+        return revert(head[1], is_test, cmd, link_env)
+    except Stop as e:
+        sys.stderr.write(f"bugbait: {e}\n")
+    except Exception as e:      # a traceback would exit 1, which means SURVIVED
+        sys.stderr.write(f"bugbait: crashed ({type(e).__name__}: {e}); nothing was tested\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

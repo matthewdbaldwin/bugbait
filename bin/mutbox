@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""mutbox run [--shards N] [--timeout SECS] [--no-node-modules] [--link-env] BATCH.json [-- CMD...]
+mutbox worker [--shards N] [--timeout SECS]          (the box's side; not for people)
+
+Runs a mutation batch on the mutation box, so the work leaves this machine. The output and the exit
+code are what `mutate --isolate [--shards N] --batch BATCH.json [--timeout SECS] [-- CMD...]` prints and
+returns here: one verdict line per mutation in batch order, the summary, then 0 all caught, 1 a survivor,
+2 nothing ran (a red baseline, an entry that does not apply), 3 a file was not restored, 130 interrupted.
+Exit 2 also means the transport failed, in two ways that are not "nothing ran": "could not reach a free box" (every
+box answered 255 or 75 before its job started, a transport program that cannot be started counting as 255), and "after its job started" (the worker printed its first stdout
+line, "mutbox: job started", then the connection dropped or the job ended 255 or 75). In the second case the job may
+have run to a verdict and may still hold the box's lock; `run` does not re-run it on another box, and a caller must
+not read that 2 as a clean batch. The "job started" line is read by `run` and never shown.
+
+`run` sends the working tree as it is now (tracked files with their uncommitted edits, untracked files
+that git does not ignore, and node_modules even though git ignores it: the box has no token for the private
+packages, so it cannot install them) plus the batch, as one tar stream on the transport's stdin. This tree is
+never written to. Paths in the batch are relative to the git top, as `mutate` reads them; run it from there.
+
+`run` contacts no box when $HOME (resolved) is not the account's passwd home: ssh reads its config and keys from the
+passwd home whatever $HOME says, so a trial under a temporary HOME would still reach the real boxes. That is exit 2
+"could not reach a free box", on one line, and no transport of any kind is started. MUTBOX_ALLOW_OTHER_HOME=1 turns the
+rule off. `worker` is not affected.
+
+The transport is MUTBOX_TRANSPORT, split like a shell command line, with `--shards`/`--timeout` appended. A
+MUTBOX_TRANSPORT or MUTBOX_HOSTS entry that does not parse (an unclosed quote) or is blank is exit 2 before any box
+is tried.
+Default: `ssh mutbox-worker worker` (the forced-command key).
+
+MUTBOX_HOSTS is an ordered, comma-separated list of boxes, used when MUTBOX_TRANSPORT is not set. A bare name is an
+ssh alias run as `ssh NAME worker`; an entry with a space in it is a whole transport command. `run` tries them in
+order and moves on from a box it cannot reach (ssh answers 255) or one that is busy (its worker answers 75); any
+other result, a survivor included, is the answer. Only when every box fails does it exit 2 with "could not reach".
+A worker runs one job at a time (a lock in MUTBOX_STATE) and refuses a second with 75 before it reads anything.
+
+`worker` makes jobs/<id> under MUTBOX_STATE (default /var/lib/mutbox), unpacks the tree there, commits it as
+a throwaway git repo, and runs `mutate --isolate [--shards N] --batch` in it. The suite sees only PATH, LANG,
+a HOME and TMPDIR inside the job, CI=1, an empty git config, and MUTATE_FREE_CORES when the box sets it (its fixed share
+of cores): none of the caller's tokens, ssh agent or cloud keys (it never gets them and the box has none of its own). A finished job's unpacked tree and scratch go at once
+(MUTBOX_KEEP_TREE=1 keeps them); its small result files stay 24 h, then the next run removes the folder. Before a job unpacks, the worker
+also keeps jobs/ under a size budget: it drops the oldest folders until jobs/ plus the job's estimate fits MUTBOX_JOBS_MAX_GB
+(default half the filesystem) and the disk has MUTBOX_MIN_FREE_GB (default 10%, at least 2 GB) plus the job's estimate
+(MUTBOX_JOB_ESTIMATE_GB, default the largest job folder, at least 1 GB) free; if even an empty jobs/ leaves less than the floor, it refuses
+with exit 2 and a problem line, before "job started", and the caller runs the batch locally.
+
+The caller sizes --timeout from its own baseline, and this box may be slower. When mutate ends 9 (its baseline
+killed by the limit), the worker runs each of the batch's commands once on the unchanged tree, timed (each under
+MUTBOX_BASELINE_MAX, default 3600 s), and reruns the batch once with --timeout max(limit, ceil(2.5 x the slowest)); every
+entry's "timeout" in the job's batch.json is raised to that (a larger one of its own is kept), so the file records the
+limit each entry ran under. stderr says "mutbox: the baseline took B s on this box, over ...; rerunning with --timeout N".
+A baseline that is red, cannot start or passes the cap when timed, or that fits the limit after all, is not rerun: exit 9."""
+import fcntl
+import io
+import json
+import math
+import os
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import uuid
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REQUEST = ".mutbox-request.json"
+KEEP_S = 24 * 3600
+GB = 1024 ** 3
+JOBS_SHARE = 0.5          # the default cap on the jobs folder: this share of the filesystem
+FLOOR_SHARE = 0.1         # the default floor of free space: this share of the filesystem, but at least FLOOR_MIN_GB
+FLOOR_MIN_GB = 2.0
+ESTIMATE_GB = 1.0         # what a job needs at least: a bigger job folder on disk (one kept with MUTBOX_KEEP_TREE) raises it
+RUNNING = ".running"      # in a job folder from its making until the worker ends; one left behind means the worker was killed
+DEFAULT_TRANSPORT = "ssh mutbox-worker worker"
+STARTED = b"mutbox: job started\n"      # the worker's first stdout line once it holds the lock and runs mutate
+BUSY = 75      # the worker's answer when a job is already running (EX_TEMPFAIL)
+BASELINE_TIMEOUT = 9      # mutate's exit when --timeout killed the unchanged baseline: on the box, its speed
+BOX_FACTOR = 2.5          # a rerun's limit: this many times the box's own baseline
+BASELINE_MAX_S = 3600     # MUTBOX_BASELINE_MAX: the longest the box times one baseline command before giving up
+USAGE = (__doc__ or "").split("\n\n")[0]
+
+
+class Stop(Exception):
+    """An answer that ends `run` whatever box is next: its exit code."""
+
+
+def die(msg, code=2):
+    sys.stderr.write(f"mutbox: {msg}\n")
+    return code
+
+
+def other_home():
+    """Why no box may be contacted from here, or "": $HOME is not the home ssh would take its config and keys from."""
+    if os.environ.get("MUTBOX_ALLOW_OTHER_HOME") == "1":
+        return ""
+    try:
+        real = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return ""      # no passwd entry, so no passwd home to differ from
+    home = os.environ.get("HOME")
+    if home and os.path.realpath(home) == os.path.realpath(real):
+        return ""
+    return (f"HOME ({home!r}) is not this account's home ({real!r}), where ssh finds its config and keys; "
+            "no box was contacted (MUTBOX_ALLOW_OTHER_HOME=1 overrides)")
+
+
+def split_flags(argv):
+    """Returns (flags, positional, cmd). cmd is what follows `--`, or None."""
+    flags, pos, cmd, i = {}, [], None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            cmd = argv[i + 1:]
+            break
+        if a in ("--shards", "--timeout"):
+            if i + 1 >= len(argv):
+                raise ValueError(f"{a} wants a value")
+            flags[a], i = argv[i + 1], i + 1
+        elif a in ("--no-node-modules", "--link-env"):
+            flags[a] = True
+        elif a.startswith("--"):
+            raise ValueError(f"unknown flag {a}")
+        else:
+            pos.append(a)
+        i += 1
+    return flags, pos, cmd
+
+
+def tree_files(top, link_env):
+    """The files to send: tracked and untracked, without the untracked env files (mutate's rule: the box commits what
+    it gets, so one sent would be in the copy there) unless --link-env."""
+    def ls(*which):
+        out = subprocess.run(["git", "ls-files", "-z", *which, "--exclude-standard"], cwd=top, capture_output=True,
+                             stdin=subprocess.DEVNULL)
+        if out.returncode:
+            raise RuntimeError(os.fsdecode(out.stderr).strip() or "git ls-files failed")
+        return [os.fsdecode(f) for f in out.stdout.split(b"\0") if f]
+
+    def env_file(f):
+        name = os.path.basename(f)
+        return name in (".env", ".envrc") or name.startswith(".env.") or name.endswith(".env")
+
+    left = set() if link_env else {f for f in ls("-o") if env_file(f)}
+    return [f for f in ls("-co") if f not in left]
+
+
+def close_quietly(pipe):
+    """Close a pipe whose reader may be gone. Left open, its buffered bytes are flushed when it is collected,
+    and that flush into a dead transport prints a BrokenPipeError traceback after mutbox's own message."""
+    try:
+        pipe.close()
+    except OSError:
+        pass      # close() still closes the file when its flush fails
+
+
+def run(argv):
+    try:
+        flags, pos, cmd = split_flags(argv)
+    except ValueError as e:
+        return die(f"{e}\n{USAGE}")
+    if len(pos) != 1:
+        return die(f"run wants one BATCH.json\n{USAGE}")
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL)
+    if top.returncode:
+        return die("run needs a git working tree here (it ships it); nothing was sent")
+    top = top.stdout.strip()
+    try:
+        with open(pos[0]) as fh:
+            batch = json.load(fh)
+    except (OSError, ValueError) as e:
+        return die(f"cannot read {pos[0]}: {e}")
+    try:
+        files = tree_files(top, "--link-env" in flags)
+    except RuntimeError as e:
+        return die(str(e))
+    failed = []
+    try:
+        boxes = transports()
+    except ValueError as e:
+        return die(f"{e}; nothing was sent")
+    refused = other_home()
+    if refused:
+        return die(f"could not reach a free box: {refused}")
+    for i, transport in enumerate(boxes):
+        transport += [a for k in ("--shards", "--timeout") if k in flags for a in (k, flags[k])]
+        shown = " ".join(transport)
+        try:
+            rc, started = send(transport, top, files, batch, cmd, flags)
+        except Stop as stop:
+            return stop.args[0]
+        if started and rc in (255, BUSY):
+            # The job began on that box: a lost connection (or a job that itself ends 75) is not "never ran".
+            return die(f"`{shown}` ended with {rc} after its job started; not re-running it on another box")
+        if rc not in (255, BUSY):
+            return rc
+        why = "unreachable" if rc == 255 else "busy"
+        failed.append((shown, why))
+        print(f"mutbox: `{shown}` {why}" + ("; trying the next box" if i + 1 < len(boxes) else ""), file=sys.stderr)
+    return die("could not reach a free box: " + "; ".join(f"`{h}` {why}" for h, why in failed))
+
+
+def transports():
+    """The boxes to try, in order: MUTBOX_TRANSPORT alone when set, else MUTBOX_HOSTS, else the default."""
+    if os.environ.get("MUTBOX_TRANSPORT"):
+        return [command("MUTBOX_TRANSPORT", os.environ["MUTBOX_TRANSPORT"])]
+    hosts = [h.strip() for h in os.environ.get("MUTBOX_HOSTS", "").split(",") if h.strip()]
+    if not hosts:
+        return [shlex.split(DEFAULT_TRANSPORT)]
+    return [command("MUTBOX_HOSTS", h) if " " in h else ["ssh", "--", h, "worker"] for h in hosts]
+
+
+def command(name, text):
+    """`text` split like a shell command line; ValueError naming the setting when it does not parse or is blank."""
+    try:
+        words = shlex.split(text)
+    except ValueError as e:
+        raise ValueError(f"{name} entry {text!r} does not parse: {e}") from None
+    if not words:
+        raise ValueError(f"{name} is set but blank")
+    return words
+
+
+def send(transport, top, files, batch, cmd, flags):
+    """One attempt on one transport: the exit code it ends with (255 unreachable, BUSY, or what the job returned) and whether the job had started."""
+    try:
+        proc = subprocess.Popen(transport, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError:
+        return 255, False      # the program cannot be started (missing ssh, a typo in MUTBOX_HOSTS): as unreachable as a dead box
+    started = []
+
+    def relay():
+        first = proc.stdout.readline()
+        if first == STARTED:
+            started.append(True)
+        else:
+            sys.stdout.buffer.write(first)
+            sys.stdout.buffer.flush()
+        for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+
+    pump = threading.Thread(target=relay, daemon=True)
+    pump.start()
+    request = json.dumps({"batch": batch, "cmd": cmd}).encode()
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+            info = tarfile.TarInfo(REQUEST)
+            info.size = len(request)
+            tar.addfile(info, io.BytesIO(request))
+            for rel in files:
+                if rel.startswith("node_modules/"):
+                    continue      # the whole directory goes below, unless --no-node-modules
+                if os.path.lexists(os.path.join(top, rel)):
+                    tar.add(os.path.join(top, rel), arcname=rel, recursive=False)
+            nm = os.path.join(top, "node_modules")
+            if "--no-node-modules" not in flags and os.path.isdir(nm):
+                tar.add(nm, arcname="node_modules")
+        proc.stdin.close()
+    except BrokenPipeError:
+        close_quietly(proc.stdin)      # the transport ended early; its exit code says why
+    except OSError as e:      # a file unreadable or gone mid-stream: nothing complete was sent
+        proc.terminate()
+        close_quietly(proc.stdin)
+        proc.wait()
+        raise Stop(die(f"cannot read {e.filename or 'a file'} to send: {e.strerror or e}"))
+    except KeyboardInterrupt:
+        proc.terminate()
+        proc.wait()
+        raise Stop(130)
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        proc.wait()
+        raise Stop(130)
+    pump.join(5)
+    if rc < 0:
+        raise Stop(128 - rc)      # the transport died of a signal: the shell's way of saying so
+    return rc, bool(started)
+
+
+def folder_size(path):
+    """Bytes a folder takes on disk (allocated blocks), symlinks not followed."""
+    total, stack = 0, [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += st.st_blocks * 512
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+            continue
+        except OSError:
+            continue
+    return total
+
+
+def gb_setting(env, name, default):
+    """A size in bytes from the setting NAME (GB, may be fractional), else DEFAULT bytes."""
+    try:
+        v = float(env.get(name) or "")
+        if v >= 0 and v != float("inf"):
+            return int(v * GB)
+    except ValueError:
+        pass
+    return default
+
+
+def job_budget(total, finished, env):
+    """(cap on the jobs folder, floor of free space, what this job is expected to need), in bytes, for a filesystem of
+    TOTAL bytes whose finished job folders weigh FINISHED. MUTBOX_JOBS_MAX_GB, MUTBOX_MIN_FREE_GB and
+    MUTBOX_JOB_ESTIMATE_GB override: by default half the filesystem, 10% (at least 2 GB) and the largest job folder, at least 1 GB."""
+    cap = gb_setting(env, "MUTBOX_JOBS_MAX_GB", int(total * JOBS_SHARE))
+    floor = gb_setting(env, "MUTBOX_MIN_FREE_GB", max(int(FLOOR_MIN_GB * GB), int(total * FLOOR_SHARE)))
+    estimate = gb_setting(env, "MUTBOX_JOB_ESTIMATE_GB", max([int(ESTIMATE_GB * GB), *finished]))
+    return cap, floor, estimate
+
+
+def make_room(jobs, disk_usage=shutil.disk_usage, env=os.environ):
+    """Drop the oldest job folders until the jobs folder, plus this job's estimate, fits its cap and the disk has the floor
+    plus that estimate free. Returns None, or the sentence that refuses the job when the floor cannot be had even with every
+    folder gone.
+
+    Every folder is droppable, a `.running` marker or not: the caller holds the box lock, a job keeps that lock (its process
+    group inherits the descriptor) until the job and everything it started has ended, and the worker takes it before this
+    runs, so no job can be running now and a marker seen here was left by a worker that was killed. This job's own folder
+    does not exist yet; it is made after this returns."""
+    folders = []      # (mtime, name, bytes)
+    for name in os.listdir(jobs):
+        p = os.path.join(jobs, name)
+        try:
+            if os.path.isdir(p):
+                folders.append((os.path.getmtime(p), name, folder_size(p)))
+        except OSError:
+            continue
+    folders.sort()
+    total, _, free = disk_usage(jobs)
+    cap, floor, estimate = job_budget(total, [f[2] for f in folders], env)
+    used = sum(f[2] for f in folders)      # what the jobs folder weighs now
+    while folders and (used + estimate > cap or free < floor + estimate):
+        _, name, size = folders.pop(0)
+        path = os.path.join(jobs, name)
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.lexists(path):      # only what is really gone counts as freed
+            used, free = used - size, free + size
+    if free < floor:
+        return (f"refused: only {free / GB:.1f} GB could be free on this box even with every job folder removed, "
+                f"below its floor of {floor / GB:.1f} GB (MUTBOX_MIN_FREE_GB); run this batch elsewhere")
+    return None
+
+
+def clean_old(jobs):
+    """Remove job folders older than a day. Safe while the box lock is held: no job is running then, so no folder here
+    belongs to a job still going (a job outlives a killed worker only by keeping the lock)."""
+    cutoff = time.time() - KEEP_S
+    for name in os.listdir(jobs):
+        p = os.path.join(jobs, name)
+        try:
+            if os.path.getmtime(p) < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def worker(argv):
+    try:
+        flags, pos, _ = split_flags(argv)
+    except ValueError as e:
+        return die(str(e))
+    if pos:
+        return die("worker takes no file")
+    try:
+        limit = float(flags["--timeout"]) if "--timeout" in flags else None
+    except ValueError:
+        limit = -1
+    if limit is not None and not 0 < limit < float("inf"):
+        return die("--timeout wants a positive number of seconds")
+    state = os.environ.get("MUTBOX_STATE") or "/var/lib/mutbox"
+    jobs = os.path.join(state, "jobs")
+    os.makedirs(jobs, exist_ok=True)
+    # One job at a time: a second caller is told at once, before it sends anything, and tries its next box.
+    lock = os.open(os.path.join(state, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return die("busy: a job is already running on this box", BUSY)
+    clean_old(jobs)
+    refused = make_room(jobs)
+    if refused:
+        return die(refused)      # before anything is read or unpacked, and before "job started": the caller runs it elsewhere
+    job = os.path.join(jobs, uuid.uuid4().hex[:12])
+    os.makedirs(job, mode=0o700)
+    open(os.path.join(job, RUNNING), "w").close()
+    try:
+        return serve(job, flags, limit, lock)
+    finally:
+        finish(job)
+
+
+def finish(job):
+    """The job is over: its folder is no longer running, and the unpacked tree and scratch (the big part) go now. What stays
+    for the day is small (batch.json). MUTBOX_KEEP_TREE=1 keeps the tree for a look."""
+    if os.environ.get("MUTBOX_KEEP_TREE") != "1":
+        for part in ("tree", "tmp"):
+            shutil.rmtree(os.path.join(job, part), ignore_errors=True)
+    try:
+        os.unlink(os.path.join(job, RUNNING))
+    except OSError:
+        pass
+
+
+def serve(job, flags, limit, lock):
+    tree, tmp = os.path.join(job, "tree"), os.path.join(job, "tmp")
+    os.makedirs(tree)
+    os.makedirs(tmp)
+    request = None
+    try:
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
+            for m in tar:
+                if m.name == REQUEST:
+                    request = json.load(tar.extractfile(m))
+                else:
+                    tar.extract(m, tree, filter="data")
+    except (tarfile.TarError, ValueError, OSError) as e:
+        return die(f"the tree did not arrive whole: {e}")
+    if request is None:
+        return die("no request in the stream")
+    spec = os.path.join(job, "batch.json")
+    with open(spec, "w") as fh:
+        json.dump(request["batch"], fh)
+    # What the suite may see: nothing of the caller's environment, which is where keys and agents arrive.
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": os.environ.get("LANG", "C.UTF-8"),
+           "HOME": job, "TMPDIR": tmp, "CI": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    # The box's own share of cores, read by mutate's free_cores(): the worker's own setting (a box with a fixed share, or a
+    # test pinning the shard count), never a key of the caller's (ssh forwards none of the caller's variables into the forced
+    # command), so `--shards N` is not lowered by whatever load the box happens to carry.
+    if os.environ.get("MUTATE_FREE_CORES"):
+        env["MUTATE_FREE_CORES"] = os.environ["MUTATE_FREE_CORES"]
+    # node_modules stays out of the commit, so mutate links it from the job's tree instead of checking out a copy per shard.
+    ident = ["-c", "user.name=mutbox", "-c", "user.email=mutbox@localhost"]
+    for step, args in (("init", ["init", "-q"]), ("add", ["add", "-A", "."]),
+                       ("commit", [*ident, "commit", "-q", "--no-verify", "-m", "tree"])):
+        r = subprocess.run(["git", *args], cwd=tree, env=env, capture_output=True, stdin=subprocess.DEVNULL)
+        if step == "init" and not r.returncode:
+            with open(os.path.join(tree, ".git", "info", "exclude"), "a") as fh:
+                fh.write("node_modules/\n")
+        if r.returncode:
+            return die(f"git {step} failed on the box: {os.fsdecode(r.stderr).strip()[:200]}")
+    os.set_inheritable(lock, True)
+    sys.stdout.buffer.write(STARTED)
+    sys.stdout.buffer.flush()
+    rc = run_mutate(tree, env, spec, flags, limit, request.get("cmd"), lock)
+    if rc != BASELINE_TIMEOUT:
+        return rc
+    # The caller sized the limit from its own baseline; this box may be slower. Time the baseline here, once, and
+    # rerun with a limit sized from it. The job's batch.json carries the limit each entry ran under.
+    took = time_baseline(tree, env, request["batch"], request.get("cmd"), lock)
+    if took is None:
+        return rc
+    new = rerun_timeout(limit, took)
+    limits = [e.get("timeout", limit) for e in request["batch"]]      # what each entry ran under
+    if not any(t is not None and t < new for t in limits):
+        sys.stderr.write(f"mutbox: the baseline took {took:.2f} s on this box, inside the limit; not rerun\n")
+        return rc
+    raised = [dict(e, timeout=max(e["timeout"], new) if "timeout" in e else new) for e in request["batch"]]
+    with open(spec, "w") as fh:
+        json.dump(raised, fh)
+    shown = f"the {limit:g} s limit" if limit is not None else "an entry's limit"
+    sys.stderr.write(f"mutbox: the baseline took {took:.2f} s on this box, over {shown}; rerunning with --timeout {new} "
+                     f"(max of the limit and ceil(2.5 x {took:.2f}))\n")
+    return run_mutate(tree, env, spec, flags, new, request.get("cmd"), lock)
+
+
+def rerun_timeout(limit, baseline_s):
+    """The limit a batch reruns under on this box: the given one, or ceil(2.5 x this box's baseline) when that is larger."""
+    return max(limit or 0, math.ceil(BOX_FACTOR * baseline_s))
+
+
+def baseline_max():
+    try:
+        return max(1.0, float(os.environ.get("MUTBOX_BASELINE_MAX") or BASELINE_MAX_S))
+    except ValueError:
+        return float(BASELINE_MAX_S)
+
+
+def time_baseline(tree, env, batch, cmd, lock):
+    """Seconds the slowest of the batch's commands takes here on the unchanged tree, run once each in turn, or None (with a
+    line on stderr) when one is red, cannot run or passes MUTBOX_BASELINE_MAX: then a longer limit would not help."""
+    cmds = []
+    for e in batch:
+        c = ["sh", "-c", e["cmd"]] if e.get("cmd") else list(cmd or [])
+        if c and c not in cmds:
+            cmds.append(c)
+    slowest, cap = 0.0, baseline_max()
+    for c in cmds:
+        t0 = time.monotonic()
+        try:
+            p = subprocess.Popen(c, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,))
+            # its own session, like mutate, and holding the lock: a worker killed while it runs leaves the box busy until it ends
+        except OSError as e:
+            sys.stderr.write(f"mutbox: the baseline could not be timed on this box: {e}; not rerun\n")
+            return None
+        try:
+            rc = p.wait(timeout=cap)
+        except subprocess.TimeoutExpired:
+            rc = None
+        finally:
+            try:
+                os.killpg(p.pid, 9)
+            except OSError:
+                pass
+            p.wait()
+        took = time.monotonic() - t0
+        if rc is None:
+            sys.stderr.write(f"mutbox: the baseline passed this box's own cap of {cap:g} s (MUTBOX_BASELINE_MAX); not rerun\n")
+            return None
+        if rc:
+            sys.stderr.write(f"mutbox: the baseline ran red (exit {rc}) when timed on this box; not rerun\n")
+            return None
+        slowest = max(slowest, took)
+    return slowest
+
+
+def run_mutate(tree, env, spec, flags, limit, cmd, lock):
+    """`mutate --isolate [--shards N] [--timeout LIMIT] --batch SPEC [-- CMD]` in the job's tree: its exit code."""
+    argv2 = [sys.executable, "-I", os.path.join(HERE, "mutate"), "--isolate"]      # -I: no .pth a suite left in the user site
+    if "--shards" in flags:
+        argv2 += ["--shards", flags["--shards"]]
+    if limit is not None:
+        argv2 += ["--timeout", f"{limit:g}"]
+    argv2 += ["--batch", spec]
+    if cmd:
+        argv2 += ["--", *cmd]
+    # Its own process group, killed when mutate returns: a suite's leftover servers must not outlive the job.
+    # The job's group keeps the lock fd, so a worker killed by a dropped connection leaves the box busy until the job ends.
+    p = subprocess.Popen(argv2, cwd=tree, env=env, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,))
+    try:
+        rc = p.wait()
+        return 128 - rc if rc < 0 else rc
+    except KeyboardInterrupt:
+        p.terminate()
+        p.wait()
+        return 130
+    finally:
+        try:
+            os.killpg(p.pid, 9)
+        except OSError:
+            pass
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        sys.stdout.write(USAGE + "\n")
+        return 0
+    if argv[:1] == ["run"]:
+        return run(argv[1:])
+    if argv[:1] == ["worker"]:
+        return worker(argv[1:])
+    return die(USAGE)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bugbait"
+version = "0.1.0"
+description = "Mutation testing with mutants you name or generate: does a test notice this change?"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = []
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/matthewdbaldwin/bugbait"
+
+[tool.setuptools]
+packages = ["bugbait"]
+# The tools are scripts that find each other in their own directory (mutate-job runs mutate and mutbox from beside it),
+# so they install together into one bin/ as they are, rather than as entry points that would live elsewhere.
+# mutbox-ssh is left out: it is a worker box's forced command, which mutbox/install-worker.sh installs from a checkout.
+script-files = ["bin/mutate", "bin/mutate-job", "bin/mutbox", "bin/mutation-propose", "bin/mutation-generate", "bin/bugbait-stop-hook", "bin/bugbait", "bin/judge-score"]

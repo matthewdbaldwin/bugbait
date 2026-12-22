@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "tools": {"mutmut": "fixture", "stryker": "fixture"},
+  "repos": [
+    {"id": "tiny-py", "language": "python", "generator": "mutmut", "mutate": ["calc.py"],
+     "test_cmd": ["python3", "-m", "unittest", "-q", "test_calc"], "requires": ["git", "python3"]},
+    {"id": "tiny-js", "language": "javascript", "generator": "stryker", "mutate": ["lib.js"],
+     "test_cmd": ["node", "--test", "test.js"], "requires": ["git", "node"]}
+  ]
+}
