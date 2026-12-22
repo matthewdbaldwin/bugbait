@@ -5,7 +5,7 @@ whether they can fail. Python 3.12+, git, standard library only.
 
 ## Set up (one command)
 
-    pipx install git+https://github.com/matthewdbaldwin/bugbait.git      # or: pip install . in a virtual environment
+    pipx install bugbait      # or, from a checkout: pip install . in a virtual environment
 
 From a checkout instead: `export PATH="$PWD/bin:$PATH"`. Then `mutate`, `mutate-job`, `bugbait` and the rest are on the PATH.
 Each tool prints its manual with no arguments or `--help`.

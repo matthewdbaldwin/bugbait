@@ -55,7 +55,7 @@ what each exit code means.
 
 ## 🚀 Install
 
-    pipx install git+https://github.com/matthewdbaldwin/bugbait.git
+    pipx install bugbait
 
 That puts `mutate`, `mutate-job`, `mutbox`, `mutation-generate`, `mutation-propose` and `bugbait` on your `PATH` (`pipx ensurepath` if
 `~/.local/bin` is not there yet). No dependencies beyond Python's standard library. `pip install` into a virtual
