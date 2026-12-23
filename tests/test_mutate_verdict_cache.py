@@ -36,11 +36,13 @@ class VerdictCache(unittest.TestCase):
         with open(self.log) as fh:
             return len(fh.read().split())
 
-    def batch(self, entries, script="sh tests/check.sh", cache=True, cwd=None, worker=None):
+    def batch(self, entries, script="sh tests/check.sh", cache=True, cwd=None, worker=None, role=None):
         spec = os.path.join(self.tmp.name, "batch.json")
         with open(spec, "w") as fh:
             json.dump(entries, fh)
-        env = {k: v for k, v in os.environ.items() if k != "MUTATE_VERDICT_CACHE"}
+        env = {k: v for k, v in os.environ.items() if k not in ("MUTATE_VERDICT_CACHE", "MUTATE_SHARD_ROLE")}
+        if role is not None:
+            env["MUTATE_SHARD_ROLE"] = role       # what a --shards run gives its workers: "shard", or "recheck" for the serial re-check
         if cache:
             env["MUTATE_VERDICT_CACHE"] = self.cache
         if worker is not None:
@@ -138,6 +140,41 @@ class VerdictCache(unittest.TestCase):
 
     def test_the_serial_recheck_worker_and_a_plain_run_do_store_a_survivor(self):
         self.batch(self.entries(), worker=0)
+        r = self.batch(self.entries())
+        self.assertRegex(r.stdout, r"2/2 SURVIVED .*\(cached\)")
+
+    def test_shard_worker_zero_stores_no_survivor_either(self):
+        # it shares its number with the serial re-check, so the number alone cannot say which one is running
+        self.batch(self.entries(), worker=0, role="shard")
+        r = self.batch(self.entries())
+        self.assertRegex(r.stdout, r"1/2 CAUGHT .*cached")
+        self.assertNotRegex(r.stdout, r"2/2 SURVIVED .*cached")
+
+    def test_the_serial_recheck_reads_nothing_from_the_cache(self):
+        self.batch(self.entries())
+        before = self.runs()
+        r = self.batch(self.entries(), worker=0, role="recheck")
+        self.assertNotIn("cached", r.stdout)                # it is there to run: a stored catch may be a shard's, made under load
+        self.assertIn("1 caught, 1 survived, 0 not run", r.stdout)
+        self.assertEqual(self.runs(), before + 4)           # the baseline, both mutants, and the catch's unchanged rerun
+
+    def test_a_stored_catch_by_the_timeout_is_not_read(self):
+        # mutate never stores one; an entry that says so (another version's, a hand edit) would skip the re-check of a timeout catch
+        self.batch(self.entries())
+        for name in os.listdir(self.cache):
+            path = os.path.join(self.cache, name)
+            with open(path) as fh:
+                got = json.load(fh)
+            if got["kind"] == "CAUGHT":
+                with open(path, "w") as fh:
+                    json.dump({"kind": "CAUGHT", "exit": 124}, fh)
+        r = self.batch(self.entries())
+        self.assertRegex(r.stdout, r"1/2 CAUGHT [^\n]*\(exit 1\)")          # run again, and caught for what it is
+        self.assertRegex(r.stdout, r"2/2 SURVIVED .*\(cached\)")            # the entry beside it is still read
+        self.assertNotIn("exit 124", r.stdout)
+
+    def test_the_serial_recheck_stores_the_survivor_it_ran(self):
+        self.batch(self.entries(), worker=0, role="recheck")
         r = self.batch(self.entries())
         self.assertRegex(r.stdout, r"2/2 SURVIVED .*\(cached\)")
 

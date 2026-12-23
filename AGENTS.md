@@ -47,5 +47,6 @@ To check that a new test kills a given mutant: `bugbait prove FILE OLD NEW -- CM
 
 One file: `cd tests && python3 -B -m unittest -q test_scan`. Standard library only. See [CONTRIBUTING.md](CONTRIBUTING.md).
 Use `REQUIRE_PYTEST=1` to make the tests that need pytest fail instead of skipping when it is missing.
+`REQUIRE_JEST=1` and `REQUIRE_VITEST=1` do the same for the real-runner tests in `test_mutate_js_coverage` (`MUTATE_TEST_NODE_MODULES=DIR` points them at a `node_modules`).
 
 More: [README.md](README.md) for every tool, [docs/](docs/) for each in depth.

@@ -1,7 +1,10 @@
 """mutate --batch on a jest or vitest command: one coverage run per test file builds a line -> test files map, and each mutation then
 runs only the test files whose coverage reaches its line; a line no test reached is NO-COVERAGE and is not run. Any other command
-is unchanged. The runners here are fakes that print the same coverage-final.json (istanbul shape) the real ones write; one test at the
-end runs a real jest when there is one on PATH."""
+is unchanged. The runners here are fakes that print the same coverage-final.json (istanbul shape) the real ones write and read their
+command line as the real ones do; the tests at the end run a real jest and a real vitest when there is one: on PATH, or in the
+node_modules directory MUTATE_TEST_NODE_MODULES names. They skip otherwise; REQUIRE_JEST=1 and REQUIRE_VITEST=1 turn the skip into a failure."""
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -31,13 +34,34 @@ with open(os.path.join(here, "calls.log"), "a") as fh:
     fh.write(name + " " + " ".join(args) + "\n")
 with open(os.path.join(here, "envs.log"), "a") as fh:
     fh.write(os.environ.get("FOO", "") + "\n")
-files = [a for a in args if a.endswith(".test.js")]
+# What the real runners refuse (jest 30, vitest 5): an option they do not have, and for vitest a word right after --silent, which takes a value.
+unknown = {"jest": {"--run"}, "vitest": {"--runInBand", "-i", "--ci", "--forceExit", "--verbose"}}[name]
+if any(a in unknown for a in args) or (name == "vitest" and any(a == "--silent" and not b.startswith("-") for a, b in zip(args, args[1:]))):
+    sys.exit(1)
+# The command line as the real runner reads it. jest (yargs): --coverageReporters takes every word up to the next option, in the
+# --opt=value form too, and the words after a bare -- are all test files. vitest (cac): the words after a bare -- are not test files.
+words, taking = [], False
+for i, a in enumerate(args):
+    if a == "--":
+        if name == "jest":
+            words += args[i + 1:]
+        break
+    if a.startswith("-"):
+        taking = name == "jest" and a.split("=", 1)[0] == "--coverageReporters"
+    elif not taking:
+        words.append(a)
+files = [a for a in words if a.endswith(".test.js")]
 cov = [a for a in args if a == "--coverage" or a == "--coverage.enabled"]
 if cov:
     d = [a.split("=", 1)[1] for a in args if a.startswith("--coverageDirectory=") or a.startswith("--coverage.reportsDirectory=")][0]
-    reach = json.load(open(os.path.join(here, "reach.json")))[files[0]]
+    every = json.load(open(os.path.join(here, "reach.json")))
     src = os.path.join(here, "src.js")
-    stmts = reach.get("stmts") or [[ln, ln, 1 if ln in reach["covered"] else 0] for ln in reach["all"]]
+    merged = {}          # no test file named: the whole suite runs, and a statement any file ran is run
+    for f in files or sorted(every):
+        reach = every[f]
+        for a, b, h in reach.get("stmts") or [[ln, ln, 1 if ln in reach["covered"] else 0] for ln in reach["all"]]:
+            merged[(a, b)] = merged.get((a, b), 0) or h
+    stmts = [[a, b, h] for (a, b), h in merged.items()]
     smap = {str(i): {"start": {"line": a, "column": 0}, "end": {"line": b, "column": 9}} for i, (a, b, _) in enumerate(stmts)}
     hits = {str(i): h for i, (_, _, h) in enumerate(stmts)}
     os.makedirs(d, exist_ok=True)
@@ -125,6 +149,55 @@ class JsCoverage(unittest.TestCase):
         cov = [c for c in self.lines() if " --coverage " in c + " "]
         self.assertEqual(len(cov), 2)
         self.assertEqual(sorted(t for c in cov for t in c.split() if t.endswith(".test.js")), ["a.test.js", "b.test.js"])
+
+    def test_the_coverage_run_names_its_test_file_where_no_option_can_take_it(self):
+        """jest reads the words after --coverageReporters as more reporters, and vitest drops the words after a bare --: either way
+        the run is the whole suite. So the test file comes before every coverage option, and no bare -- is used."""
+        for runner, cmd in (("jest", self.JEST), ("vitest", self.VITEST)):
+            open(self.calls, "w").close()
+            self.mutate([self.entry("a - b", "a + b", 5)], cmd)
+            cov = [c.split() for c in self.lines() if "--coverage" in c.split() or "--coverage.enabled" in c.split()]
+            self.assertEqual(len(cov), 2, runner)
+            for words in cov:
+                first = min(i for i, w in enumerate(words) if w.startswith("--coverage"))
+                files = [i for i, w in enumerate(words) if w.endswith(".test.js")]
+                self.assertEqual(len(files), 1, words)
+                self.assertLess(files[0], first, words)
+                self.assertTrue(all(w.startswith("-") for w in words[first:]), words)
+                self.assertNotIn("--", words)
+
+    def test_the_users_own_flags_stay_before_the_test_file_in_the_coverage_run(self):
+        self.mutate([self.entry("a - b", "a + b", 5)], ["npx", "jest", "--ci", "--runInBand", "a.test.js", "b.test.js"])
+        cov = [c for c in self.lines() if " --coverage " in c + " "]
+        self.assertEqual([c.split()[:4] for c in cov], [["jest", "--ci", "--runInBand", "a.test.js"], ["jest", "--ci", "--runInBand", "b.test.js"]])
+        self.assertEqual(self.ran_tests("jest")[-1], ["a.test.js"])
+
+    def test_vitest_gets_its_test_files_before_the_users_flags(self):
+        """vitest's --silent takes a value, so `--silent a.test.js` is refused: the files go first, in the coverage runs and the selected run."""
+        r = self.mutate([self.entry("a - b", "a + b", 5)], ["node_modules/.bin/vitest", "run", "a.test.js", "b.test.js", "--no-cache", "--silent"])
+        self.assertNotIn("the coverage run of", r.stderr)
+        self.assertIn("1 caught, 0 survived, 0 not run", r.stdout)
+        cov = [c.split() for c in self.lines() if "--coverage.enabled" in c.split()]
+        self.assertEqual([c[:5] for c in cov], [["vitest", "run", "a.test.js", "--no-cache", "--silent"], ["vitest", "run", "b.test.js", "--no-cache", "--silent"]])
+        self.assertIn("vitest run a.test.js --no-cache --silent", self.lines())      # the selected run
+        self.assertEqual(self.ran_tests("vitest")[-1], ["a.test.js"])
+
+    def test_a_flag_the_runner_refuses_is_a_red_baseline_and_no_coverage_run(self):
+        for cmd in (["node_modules/.bin/vitest", "run", "--ci", "a.test.js", "b.test.js"], ["node_modules/.bin/vitest", "run", "a.test.js", "--runInBand"],
+                    ["node_modules/.bin/vitest", "-i", "a.test.js"], ["node_modules/.bin/vitest", "run", "--verbose", "a.test.js"],
+                    ["node_modules/.bin/vitest", "run", "--forceExit", "a.test.js"], ["node_modules/.bin/jest", "--run", "a.test.js", "b.test.js"]):
+            open(self.calls, "w").close()
+            r = self.mutate([self.entry("a - b", "a + b", 5)], cmd)
+            self.assertEqual(r.returncode, 2, cmd)
+            self.assertIn("baseline red", r.stderr, cmd)
+            self.assertEqual([c for c in self.lines() if "--coverage" in c], [], cmd)
+
+    def test_a_bare_double_dash_in_the_command_runs_the_whole_command(self):
+        for cmd in (["node_modules/.bin/jest", "--", "a.test.js", "b.test.js"], ["node_modules/.bin/vitest", "run", "a.test.js", "--", "b.test.js"],
+                    ["npm", "test", "--", "a.test.js"], ["yarn", "jest", "a.test.js"]):
+            open(self.calls, "w").close()
+            self.mutate([self.entry("a - b", "a + b", 5)], cmd)
+            self.assertEqual([c for c in self.lines() if "--coverage" in c], [], cmd)
 
     def test_no_coverage_map_turns_it_off(self):
         r = self.mutate([self.entry("a * b", "a + b", 8)], self.JEST, flags=("--no-coverage-map",))
@@ -221,24 +294,139 @@ class JsCoverage(unittest.TestCase):
             self.assertEqual([c for c in self.lines() if "--coverage" in c], [], sub)
 
 
-@unittest.skipUnless(shutil.which("jest"), "no jest on PATH")
-class RealJest(unittest.TestCase):
+def _real(runner):
+    """The real RUNNER's path: node_modules/.bin of the directory MUTATE_TEST_NODE_MODULES names, else PATH; None when there is none."""
+    root = os.environ.get("MUTATE_TEST_NODE_MODULES")
+    if root:
+        path = os.path.join(os.path.abspath(root), ".bin", runner)
+        if os.access(path, os.X_OK):
+            return path
+    return shutil.which(runner)
+
+
+def _node_modules(path):
+    """The node_modules directory the runner at PATH was installed into, or None."""
+    for start in (os.path.abspath(path), os.path.realpath(path)):
+        d = os.path.dirname(start)
+        while d != os.path.dirname(d):
+            if os.path.basename(d) == "node_modules":
+                return d
+            d = os.path.dirname(d)
+    return None
+
+
+def _load_mutate():
+    loader = importlib.machinery.SourceFileLoader("mutate_js_cov_mod", MUTATE)
+    spec = importlib.util.spec_from_loader("mutate_js_cov_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class RealRunner(unittest.TestCase):
+    """Two test files, each reaching one function of src.js: the map of each must hold its own function's line and not the other's."""
+    RUNNER = None
+
+    def need(self, runner):
+        path = _real(runner)
+        if not path:
+            if os.environ.get("REQUIRE_" + runner.upper()):
+                self.fail(f"REQUIRE_{runner.upper()} is set and there is no {runner} on PATH or in MUTATE_TEST_NODE_MODULES")
+            self.skipTest(f"no {runner} on PATH or in MUTATE_TEST_NODE_MODULES")
+        return path
+
+    def fixture(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = os.path.realpath(tmp.name)
+        for rel, text in files:
+            with open(os.path.join(d, rel), "w") as fh:
+                fh.write(text)
+        subprocess.run(["git", "init", "-q", d], check=True)
+        return d
+
+    def maps(self, d, cmd):
+        """{test file: the lines of src.js it ran} from mutate's own coverage runs of CMD in D."""
+        mod = _load_mutate()
+        self.addCleanup(lambda: [shutil.rmtree(p, True) for p in mod._private])
+        back = os.getcwd()
+        self.addCleanup(os.chdir, back)
+        os.chdir(d)
+        mod._timeout[0] = 60
+        shape = mod._js_shape(cmd)
+        self.assertIsNotNone(shape, cmd)
+        cov = mod._js_coverage_map(shape, cmd)
+        self.assertIsNotNone(cov, cmd)
+        return cov["hit"][os.path.join(d, "src.js")]
+
+    def check(self, hit):
+        self.assertIn(2, hit["a.test.js"])              # add
+        self.assertNotIn(5, hit["a.test.js"], hit)      # mul: only b.test.js calls it
+        self.assertIn(5, hit["b.test.js"])
+        self.assertNotIn(2, hit["b.test.js"], hit)
+        self.assertNotEqual(hit["a.test.js"], hit["b.test.js"])
+
+
+JEST_FILES = (("src.js", "function add(a, b) {\n  return a + b;\n}\nfunction mul(a, b) {\n  return a * b;\n}\nmodule.exports = { add, mul };\n"),
+              ("a.test.js", "const { add } = require('./src');\ntest('adds', () => { expect(add(1, 2)).toBe(3); });\n"),
+              ("b.test.js", "const { mul } = require('./src');\ntest('muls', () => { expect(mul(2, 3)).toBe(6); });\n"),
+              ("package.json", "{\"jest\": {\"testEnvironment\": \"node\"}}\n"))
+VITEST_FILES = (("src.js", "export function add(a, b) {\n  return a + b;\n}\nexport function mul(a, b) {\n  return a * b;\n}\n"),
+                ("a.test.js", "import { test, expect } from 'vitest';\nimport { add } from './src.js';\ntest('adds', () => { expect(add(1, 2)).toBe(3); });\n"),
+                ("b.test.js", "import { test, expect } from 'vitest';\nimport { mul } from './src.js';\ntest('muls', () => { expect(mul(2, 3)).toBe(6); });\n"),
+                ("package.json", "{\"type\": \"module\"}\n"))
+
+
+class RealJest(RealRunner):
+    def test_each_test_files_map_holds_only_the_lines_it_ran(self):
+        jest = self.need("jest")
+        d = self.fixture(JEST_FILES)
+        self.check(self.maps(d, [jest, "a.test.js", "b.test.js"]))
+        self.check(self.maps(d, [jest, "--ci", "--runInBand", "a.test.js", "b.test.js"]))
+
     def test_the_real_jest_coverage_json_is_read(self):
-        with tempfile.TemporaryDirectory() as d:
-            for rel, text in (("src.js", "function add(a, b) {\n  return a + b;\n}\nfunction mul(a, b) {\n  return a * b;\n}\nmodule.exports = { add, mul };\n"),
-                              ("a.test.js", "const { add } = require('./src');\ntest('adds', () => { expect(add(1, 2)).toBe(3); });\n"),
-                              ("package.json", "{\"jest\": {\"testEnvironment\": \"node\"}}\n")):
-                with open(os.path.join(d, rel), "w") as fh:
-                    fh.write(text)
-            subprocess.run(["git", "init", "-q", d], check=True)
-            spec = os.path.join(d, "batch.json")
-            with open(spec, "w") as fh:
-                json.dump([{"file": os.path.join(d, "src.js"), "old": "a + b", "new": "a - b", "line": 2},
-                           {"file": os.path.join(d, "src.js"), "old": "a * b", "new": "a + b", "line": 5}], fh)
-            r = subprocess.run([sys.executable, MUTATE, "--batch", spec, "--", shutil.which("jest"), "a.test.js"], text=True, capture_output=True,
-                               timeout=300, cwd=d)
-            self.assertIn("1/2 CAUGHT", r.stdout, r.stdout + r.stderr)
-            self.assertIn("2/2 NO-COVERAGE", r.stdout, r.stdout + r.stderr)
+        jest = self.need("jest")
+        d = self.fixture(JEST_FILES)        # b.test.js is there and reaches line 5, but the command does not name it
+        spec = os.path.join(d, "batch.json")
+        with open(spec, "w") as fh:
+            json.dump([{"file": os.path.join(d, "src.js"), "old": "a + b", "new": "a - b", "line": 2},
+                       {"file": os.path.join(d, "src.js"), "old": "a * b", "new": "a + b", "line": 5}], fh)
+        r = subprocess.run([sys.executable, MUTATE, "--batch", spec, "--", jest, "a.test.js"], text=True, capture_output=True,
+                           timeout=300, cwd=d)
+        self.assertIn("1/2 CAUGHT", r.stdout, r.stdout + r.stderr)
+        self.assertIn("2/2 NO-COVERAGE", r.stdout, r.stdout + r.stderr)
+
+
+class RealVitest(RealRunner):
+    def need_vitest(self):
+        vitest = self.need("vitest")
+        root = _node_modules(vitest)
+        if not root or not os.path.isdir(os.path.join(root, "@vitest", "coverage-v8")):
+            if os.environ.get("REQUIRE_VITEST"):
+                self.fail("REQUIRE_VITEST is set and @vitest/coverage-v8 is not installed beside vitest")
+            self.skipTest("no @vitest/coverage-v8 beside vitest")
+        return vitest, root
+
+    def test_each_test_files_map_holds_only_the_lines_it_ran(self):
+        vitest, root = self.need_vitest()
+        d = self.fixture(VITEST_FILES)
+        os.symlink(root, os.path.join(d, "node_modules"))       # the test files import vitest, and vitest loads its coverage provider from here
+        self.check(self.maps(d, [vitest, "run", "a.test.js", "b.test.js"]))
+        self.check(self.maps(d, [vitest, "a.test.js", "b.test.js"]))
+        self.check(self.maps(d, [vitest, "run", "a.test.js", "b.test.js", "--silent", "--no-cache", "--run", "--passWithNoTests"]))
+
+    def test_a_command_with_silent_is_selected_and_judged(self):
+        vitest, root = self.need_vitest()
+        d = self.fixture(VITEST_FILES)
+        os.symlink(root, os.path.join(d, "node_modules"))
+        spec = os.path.join(d, "batch.json")
+        with open(spec, "w") as fh:
+            json.dump([{"file": os.path.join(d, "src.js"), "old": "a + b", "new": "a - b", "line": 2},
+                       {"file": os.path.join(d, "src.js"), "old": "a * b", "new": "a + b", "line": 5}], fh)
+        r = subprocess.run([sys.executable, MUTATE, "--batch", spec, "--", vitest, "run", "a.test.js", "b.test.js", "--silent"], text=True,
+                           capture_output=True, timeout=300, cwd=d)
+        self.assertNotIn("the coverage run of", r.stderr)
+        self.assertIn("2 caught, 0 survived, 0 not run", r.stdout, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

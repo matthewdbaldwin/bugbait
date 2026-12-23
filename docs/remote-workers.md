@@ -88,7 +88,107 @@ On the caller, add to `~/.ssh/config`:
         IdentityFile ~/.ssh/your_mutbox_key
         IdentitiesOnly yes
 
-Check it: `ssh mutbox-worker id` should be refused with "only `worker [--shards N] [--timeout S]` is allowed".
+Check it: `ssh mutbox-worker id` should be refused with "only `worker [--shards N] [--timeout S]`, `worker-health` or
+`worker-smoke` is allowed". Then run `mutbox health` (next section).
+
+## Checking a worker's health
+
+A full disk or a pile of processes left behind by old jobs shows up only when runs start failing. `mutbox health` asks
+every box that `mutbox run` could use (`MUTBOX_TRANSPORT`, else each of `MUTBOX_HOSTS`, else `mutbox-worker`), all of
+them, and exits non-zero when one is not fit to take a job:
+
+    $ MUTBOX_HOSTS=box-a,box-b mutbox health
+    box-a: ok
+      disk      ok    41.2 GB free (at least 6.0 GB), job folders 0.3 GB of a 30.0 GB cap
+      stale     ok    none
+      liveness  ok    smoke mutant CAUGHT in 2.4 s
+    box-b: FAIL
+      disk      FAIL  0.0 GB free (at least 6.0 GB), job folders 2.1 GB of a 30.0 GB cap: too little free
+      stale     FAIL  312 processes from job folders that are gone or finished; oldest 3d 4h
+      liveness  FAIL  answered with an error: exit 2: mutbox: the smoke job could not run on this box: No space left on device
+    $ echo $?
+    1
+
+| Check | What it reads | FAIL when |
+|---|---|---|
+| `disk` | Free space on the filesystem holding `jobs/`, the size of `jobs/`, and its cap. | Less is free than `--min-free-gb N` (default: the box's own floor, its `MUTBOX_MIN_FREE_GB`), or `jobs/` is over the cap (its `MUTBOX_JOBS_MAX_GB`). |
+| `stale` | The worker user's processes whose working directory or executable is in a job folder whose job is over. | There is at least one. The line gives the count and the oldest one's age. |
+| `liveness` | The box's own built-in smoke job (a two-line source file, a test, one mutant the test catches), run there as any job is: unpacked tree, throwaway repo, `mutate`. | It does not come back `CAUGHT` within `--timeout SECS` (default 120). The line says which: the box did not answer, answered with an error, or returned the wrong verdict. |
+
+`health` kills no process of an old job and removes no folder but its own smoke job's; clearing a box is yours to do.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every check passed on every box. |
+| 1 | A check failed. A box that cannot be reached fails its own three checks; the other boxes are still checked. |
+| 2 | Nothing failed, but a check could not be made (`not-run`): a report that cannot be read or was cut off, a box with no `/proc`, a transport that does not end in `worker`. Also a bad flag, a setting that does not parse, or a `$HOME` that is not your account's (no box is contacted). |
+| 75 | Nothing failed and nothing was unreadable, but a box was busy with a job, so it got no smoke job (liveness `busy`). Its disk and stale checks were still made. |
+
+1 wins over 2, and 2 over 75. `--json` prints one line instead:
+
+    {"ok": false, "exit": 1, "hosts": [{"host": "box-a", "ok": true,
+      "disk": {"ok": true, "status": "ok", "free_bytes": 44237532364, "min_free_bytes": 6442450944, "jobs_bytes": 322122547,
+               "cap_bytes": 32212254720, "detail": "41.2 GB free (at least 6.0 GB), ..."},
+      "stale": {"ok": true, "status": "ok", "count": 0, "oldest_s": null, "detail": "none"},
+      "liveness": {"ok": true, "status": "ok", "verdict": "CAUGHT", "seconds": 2.4, "detail": "smoke mutant CAUGHT in 2.4 s"}},
+      ...]}
+
+A `status` is one of `ok`, `fail`, `no-answer`, `error`, `wrong-verdict`, `busy`, `not-run`. A figure is `null` when the box
+gave none.
+
+From cron, every half hour, with output (and so cron's mail) only when something is wrong, a box that is busy with a job
+not counting as wrong:
+
+    */30 * * * * MUTBOX_HOSTS=box-a,box-b /path/to/bin/mutbox health > "$HOME/.mutbox-health" 2>&1 || [ $? -eq 75 ] || cat "$HOME/.mutbox-health"
+
+Only exit 75 is passed over: a failed check (1) and a check that could not be made or a `health` that could not run (2)
+still mail. A box that is busy on every run for longer than your longest job is stuck; 75 alone will not tell you, so look
+at the file now and then or count the 75s. The smoke job takes the box's one job slot for the few seconds it runs, so a
+`mutbox run` arriving in that moment sees a busy box and moves to its next one (or runs locally).
+
+### What the box is asked
+
+Two more requests are accepted by the forced command, each one whole word with nothing before or after it, so no path, flag
+or number of the caller's reaches either; `mutbox-ssh` refuses any other spelling with exit 126. Each is the transport
+with its last word, `worker`, replaced.
+
+| Request | What the box does |
+|---|---|
+| `ssh NAME worker-health` | Runs `mutbox worker-health`: reads the box's own settings, `jobs/`, `/proc` and `/proc/locks`, prints one JSON line, and creates, locks, removes and signals nothing. |
+| `ssh NAME worker-smoke` | Runs `mutbox worker-smoke`: one job like `worker`'s, on a fixture built into the box's own copy of `mutbox`. It reads nothing from the caller, not even stdin, so the tree, the batch and the test command are the box's; a stream sent with it is ignored and its command never runs. It takes the box's lock (a busy box answers 75), runs under the box's own limit of 120 s with no rerun, and skips both clean-ups a normal job starts with, the 24-hour rule and the size budget, so it removes nobody's job folder. When it ends, with a verdict, an error or because `health` gave up on it, it kills what it left running from its own folder and removes that folder. |
+
+The smoke job makes no room and asks for none: its fixture is a few KB, so it runs even on a box whose free space is under
+the floor, where `worker` would refuse a job. That is deliberate. `liveness` answers "can this box run a job at all", the
+`disk` check on the line above says the box is under its floor, and nothing is deleted to find out. A disk too full even
+for the fixture fails the smoke job ("answered with an error"). Because the box owns the fixture, `worker-smoke` is no way
+round the floor for a caller's own command.
+
+`health` reads at most 64 KB of a report and of a smoke answer and stops a box that sends more; such a box, and one whose
+report is not exactly the expected figures, is `not-run` ("could not check"), and the other boxes are still checked. Words
+of the box's that `health` prints are cut to 200 characters with control characters replaced by `?`.
+
+A job's commands run as the worker user, so a job can move its own folder away and leave a link in its place. When a job
+ends, `worker` and `worker-smoke` clean up only if the path is still the folder they made (not a link; same device and
+inode as when it was made); otherwise they remove and kill nothing and say so on stderr. A link found in `jobs/` by a
+later job's clean-up is removed as a link and never followed.
+
+A worker installed before `health` existed refuses both requests ("answered with an error: exit 126"); run
+`mutbox/install-worker.sh` on it again.
+
+### What the stale count misses
+
+A process is counted when it belongs to the worker user and its working directory or executable is in a job folder whose
+job is over: the folder is gone, or has no `.running` file, or no job is running on the box at all. That last rule is read
+from the box lock (a running job holds it; `/proc/locks` says so without touching it), so the `.running` file a killed
+worker left behind hides nothing once the box is idle. The age is from the process's start time. Not counted:
+
+- A process the kernel lists as root's although the worker user started it: one that is not dumpable or changed its uid.
+- A process that moved out: a daemon with its working directory at `/` and a system executable (`node`, `python3`), even
+  if it was started from a job folder, and one that only holds a file open there.
+- A killed worker's leftovers while another job is running: they share the box with a real job, and are counted as soon as
+  it ends. If `/proc/locks` cannot be read, the lock is taken as held and this is the rule all the time.
+
+So a count of 0 does not prove the box is clean; `ps -u mutbox` on the box does.
 
 ## Removing a worker
 

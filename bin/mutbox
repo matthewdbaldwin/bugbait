@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """mutbox run [--shards N] [--timeout SECS] [--no-node-modules] [--link-env] BATCH.json [-- CMD...]
+mutbox health [--json] [--min-free-gb N] [--timeout SECS]   is every box fit to take a job? (below)
 mutbox worker [--shards N] [--timeout SECS]          (the box's side; not for people)
+mutbox worker-health | worker-smoke                  (the box's side of `health`; they take no argument)
 
 Runs a mutation batch on the mutation box, so the work leaves this machine. The output and the exit
 code are what `mutate --isolate [--shards N] --batch BATCH.json [--timeout SECS] [-- CMD...]` prints and
@@ -48,15 +50,49 @@ killed by the limit), the worker runs each of the batch's commands once on the u
 MUTBOX_BASELINE_MAX, default 3600 s), and reruns the batch once with --timeout max(limit, ceil(2.5 x the slowest)); every
 entry's "timeout" in the job's batch.json is raised to that (a larger one of its own is kept), so the file records the
 limit each entry ran under. stderr says "mutbox: the baseline took B s on this box, over ...; rerunning with --timeout N".
-A baseline that is red, cannot start or passes the cap when timed, or that fits the limit after all, is not rerun: exit 9."""
+A baseline that is red, cannot start or passes the cap when timed, or that fits the limit after all, is not rerun: exit 9.
+
+`health` checks every box that `run` could use (MUTBOX_TRANSPORT alone when set, else each of MUTBOX_HOSTS, else the
+default), all of them, and reports three checks for each. It kills nothing and removes no folder but its own smoke job's.
+  disk      the free space on the filesystem that holds the job folders, what the job folders weigh, and their cap. FAIL when
+            less is free than --min-free-gb N (default: the box's own floor, MUTBOX_MIN_FREE_GB there) or the folders weigh
+            more than the cap (MUTBOX_JOBS_MAX_GB there).
+  stale     processes of the worker user whose working directory or executable lies in a job folder whose job is over: the
+            folder is gone, or has no `.running` file, or no job is running on the box at all (nothing holds its lock, so
+            a `.running` file was left by a killed worker). FAIL when there is one; the line gives how many and the age of
+            the oldest. Not seen: a process the kernel shows as root's (one that changed its uid or is not dumpable), one
+            that left the job folder (cwd elsewhere and a system executable) or only holds a file open there, and a killed
+            worker's leftovers while another job is running.
+  liveness  the box runs its own built-in smoke job (a two-line source file, a test and one mutant the test catches) as it
+            runs any job: unpacked tree, throwaway repo, `mutate`. The verdict must come back CAUGHT within --timeout SECS (default 120, a whole number up to 99999). FAIL says which it was:
+            the box did not answer, answered with an error, or returned the wrong verdict.
+Two fixed requests reach a box, each the transport with its last word `worker` replaced: `worker-health`, read-only, gives
+the figures for the first two checks; `worker-smoke` runs the smoke job. Nothing else is sent: no flag, no number, no
+stream, so the tree and the test command of the smoke job are the box's, never a caller's. A transport that does not end
+in `worker` cannot be asked. The smoke job takes the box's one job slot like any job, but drops no other job's folder and
+makes no room (its few KB run even on a box under its floor, which the disk check reports; a disk too full for them fails
+it), runs under the box's own limit of 120 s, and removes its own folder when it ends, also after an error or when `health`
+gives up on it.
+At most 64 KB of a report and of a smoke answer are read; a box that sends more is cut off (its transport killed).
+One line per check under each box's name, or with --json one line:
+{"ok", "exit", "hosts": [{"host", "ok", "disk": {...}, "stale": {...}, "liveness": {...}}]}, each check with "ok", "status"
+("ok", "fail", "no-answer", "error", "wrong-verdict", "busy", "not-run"), its figures and a "detail" sentence.
+Exit 0 every check on every box passed. 1 a check failed (a box that cannot be reached fails its own checks, and the others
+are still checked). 2 nothing failed but a check could not be made ("not-run": a report that cannot be read or was cut
+off, no process table, such a transport), or `health` itself could not run (a bad flag, a setting that does not parse, a
+HOME that is not the account's: then no box is contacted). 75 nothing failed and every check that could be made passed, but
+a box was busy with a job, so it got no smoke job (liveness "busy"); its disk and stale checks were still made."""
 import fcntl
 import io
 import json
 import math
 import os
 import pwd
+import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -80,10 +116,33 @@ BASELINE_TIMEOUT = 9      # mutate's exit when --timeout killed the unchanged ba
 BOX_FACTOR = 2.5          # a rerun's limit: this many times the box's own baseline
 BASELINE_MAX_S = 3600     # MUTBOX_BASELINE_MAX: the longest the box times one baseline command before giving up
 USAGE = (__doc__ or "").split("\n\n")[0]
+HEALTH = "worker-health"      # the word the box's forced command takes for the report; nothing follows it
+SMOKE_WORD = "worker-smoke"   # and the one for the smoke job; nothing follows it either
+SMOKE_LIMIT_S = 120       # the box's own limit on a smoke job's commands: the caller sends it no number
+REPORT_MAX = 64 * 1024    # the most of a box's report that `health` reads, and
+ANSWER_MAX = 64 * 1024    # of its answer to the smoke job; a box that sends more is cut off
+COUNT_MAX = 2 ** 63       # no size or count in a report is larger
+CHECKS = ("disk", "stale", "liveness")
+HEALTH_LIMIT_S = 120      # `health --timeout`: how long a box has for the report, and then for the smoke job
+# The smoke job, which a box builds from these and never takes from a caller: a source file of two lines, a test that needs
+# the second, and the one mutant that test catches.
+SMOKE = {"smoke.py": "def add(a, b):\n    return a + b\n",
+         "test_smoke.py": ("import unittest\n\nimport smoke\n\n\nclass Smoke(unittest.TestCase):\n"
+                           "    def test_add(self):\n        self.assertEqual(smoke.add(2, 3), 5)\n")}
+SMOKE_BATCH = [{"file": "smoke.py", "old": "a + b", "new": "a - b", "cmd": "python3 -B -m unittest -q test_smoke"}]
+FAILED = ("fail", "no-answer", "error", "wrong-verdict")      # exit 1; "not-run" is exit 2 and "busy" is exit 75
 
 
 class Stop(Exception):
     """An answer that ends `run` whatever box is next: its exit code."""
+
+
+class Late(Exception):
+    """The transport was still running when its time limit ended; it has been stopped (SIGTERM, then killed)."""
+
+
+class Flood(Exception):
+    """The transport wrote more than it may; it has been killed."""
 
 
 def die(msg, code=2):
@@ -336,7 +395,9 @@ def make_room(jobs, disk_usage=shutil.disk_usage, env=os.environ):
     for name in os.listdir(jobs):
         p = os.path.join(jobs, name)
         try:
-            if os.path.isdir(p):
+            if os.path.islink(p):
+                os.unlink(p)      # a link a job left: removed as a link, and what it points at is neither weighed nor dropped
+            elif os.path.isdir(p):
                 folders.append((os.path.getmtime(p), name, folder_size(p)))
         except OSError:
             continue
@@ -363,13 +424,15 @@ def clean_old(jobs):
     for name in os.listdir(jobs):
         p = os.path.join(jobs, name)
         try:
-            if os.path.getmtime(p) < cutoff:
+            if os.path.islink(p):
+                os.unlink(p)      # a link a job left: removed as a link, whatever the age of what it points at
+            elif os.path.getmtime(p) < cutoff:
                 shutil.rmtree(p, ignore_errors=True)
         except OSError:
             pass
 
 
-def worker(argv):
+def worker(argv, smoke=False):
     try:
         flags, pos, _ = split_flags(argv)
     except ValueError as e:
@@ -382,6 +445,8 @@ def worker(argv):
         limit = -1
     if limit is not None and not 0 < limit < float("inf"):
         return die("--timeout wants a positive number of seconds")
+    if smoke:
+        limit = float(SMOKE_LIMIT_S)
     state = os.environ.get("MUTBOX_STATE") or "/var/lib/mutbox"
     jobs = os.path.join(state, "jobs")
     os.makedirs(jobs, exist_ok=True)
@@ -391,17 +456,46 @@ def worker(argv):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return die("busy: a job is already running on this box", BUSY)
-    clean_old(jobs)
-    refused = make_room(jobs)
-    if refused:
-        return die(refused)      # before anything is read or unpacked, and before "job started": the caller runs it elsewhere
+    if not smoke:      # a health check's job drops nobody's folder, and its few KB need no room made: `health`'s disk check
+        # reports a box under its floor, and a disk too full even for the fixture fails the smoke job itself
+        clean_old(jobs)
+        refused = make_room(jobs)
+        if refused:
+            return die(refused)      # before anything is read or unpacked, and before "job started": the caller runs it elsewhere
     job = os.path.join(jobs, uuid.uuid4().hex[:12])
-    os.makedirs(job, mode=0o700)
-    open(os.path.join(job, RUNNING), "w").close()
+    made = None
     try:
-        return serve(job, flags, limit, lock)
+        os.makedirs(job, mode=0o700)
+        made = folder_made(job)      # before anything of the job's runs
+        open(os.path.join(job, RUNNING), "w").close()
+        return serve(job, flags, limit, lock, smoke)
     finally:
-        finish(job)
+        # The job's commands ran as this user and could move its folder away and leave a link in its place: what is
+        # cleaned up is the folder made above, or nothing.
+        if made and still_that_folder(job, made):
+            finish(job)
+            if smoke:      # nothing of a smoke job stays, whatever MUTBOX_KEEP_TREE says
+                end_job_processes(made[0])
+                if still_that_folder(job, made):
+                    shutil.rmtree(job, ignore_errors=True)
+        elif made:
+            sys.stderr.write(f"mutbox: {job} is no longer the folder this job made (moved, or a link now); "
+                             "nothing was removed through it\n")
+
+
+def folder_made(path):
+    """What identifies a folder just made: its resolved path, device and inode."""
+    st = os.lstat(path)
+    return os.path.realpath(path), st.st_dev, st.st_ino
+
+
+def still_that_folder(path, made):
+    """Is PATH, without following a link, still the folder MADE was taken from?"""
+    try:
+        st = os.lstat(path)
+        return stat.S_ISDIR(st.st_mode) and (os.path.realpath(path), st.st_dev, st.st_ino) == made
+    except OSError:
+        return False
 
 
 def finish(job):
@@ -416,22 +510,28 @@ def finish(job):
         pass
 
 
-def serve(job, flags, limit, lock):
+def serve(job, flags, limit, lock, smoke=False):
     tree, tmp = os.path.join(job, "tree"), os.path.join(job, "tmp")
     os.makedirs(tree)
     os.makedirs(tmp)
     request = None
-    try:
-        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
-            for m in tar:
-                if m.name == REQUEST:
-                    request = json.load(tar.extractfile(m))
-                else:
-                    tar.extract(m, tree, filter="data")
-    except (tarfile.TarError, ValueError, OSError) as e:
-        return die(f"the tree did not arrive whole: {e}")
-    if request is None:
-        return die("no request in the stream")
+    if smoke:      # the box's own fixture: stdin is not read, so no tree, batch or command of a caller's is in this job
+        for name, text in SMOKE.items():
+            with open(os.path.join(tree, name), "w") as fh:
+                fh.write(text)
+        request = {"batch": SMOKE_BATCH, "cmd": None}
+    else:
+        try:
+            with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
+                for m in tar:
+                    if m.name == REQUEST:
+                        request = json.load(tar.extractfile(m))
+                    else:
+                        tar.extract(m, tree, filter="data")
+        except (tarfile.TarError, ValueError, OSError) as e:
+            return die(f"the tree did not arrive whole: {e}")
+        if request is None:
+            return die("no request in the stream")
     spec = os.path.join(job, "batch.json")
     with open(spec, "w") as fh:
         json.dump(request["batch"], fh)
@@ -457,7 +557,7 @@ def serve(job, flags, limit, lock):
     sys.stdout.buffer.write(STARTED)
     sys.stdout.buffer.flush()
     rc = run_mutate(tree, env, spec, flags, limit, request.get("cmd"), lock)
-    if rc != BASELINE_TIMEOUT:
+    if rc != BASELINE_TIMEOUT or smoke:      # a smoke job too slow for the box's own limit is an answer, not a reason for a longer one
         return rc
     # The caller sized the limit from its own baseline; this box may be slower. Time the baseline here, once, and
     # rerun with a limit sized from it. The job's batch.json carries the limit each entry ran under.
@@ -556,6 +656,409 @@ def run_mutate(tree, env, spec, flags, limit, cmd, lock):
             pass
 
 
+def lock_held(lock, proc="/proc"):
+    """Is a job running on this box? A job keeps a flock on LOCK from before its folder is made until it and everything it
+    started has ended, and the kernel lists held locks in /proc/locks, by inode. Looked up there, never by trying the lock:
+    that would refuse a job arriving in the same moment. No lock file means no worker ever ran here: False. A list that
+    cannot be read is True, so a job that may be running is never called stale; so is a flock on another filesystem's file
+    of the same inode number (the device is not compared: some filesystems report another one there than stat does)."""
+    try:
+        inode = str(os.stat(lock).st_ino)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        with open(os.path.join(proc, "locks")) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return True
+    for line in lines:
+        words = line.split()      # 1: FLOCK  ADVISORY  WRITE 4242 08:01:131090 0 EOF
+        if "FLOCK" in words and len(words) >= 3 and words[-3].rsplit(":", 1)[-1] == inode:
+            return True
+    return False
+
+
+def stale_processes(jobs, lock, proc="/proc", uid=None, ticks=None):
+    """{"count", "oldest_s"} for this user's processes whose working directory or executable lies in a job folder under JOBS
+    (a resolved path) whose job is over: the folder is gone, or it has no `.running` marker any more, or no job holds the box
+    lock (LOCK) at all, so a marker still there was left by a worker that was killed. None when there is no process table to
+    read. Read-only: it follows /proc's links by name and signals nothing.
+
+    A job in flight holds the lock and has its marker from before anything is unpacked until after the job's process group
+    is killed, so its processes are never counted, whatever folder of its tree a shard has already removed."""
+    try:
+        with open(os.path.join(proc, "uptime")) as fh:
+            uptime = float(fh.read().split()[0])
+        pids = [n for n in os.listdir(proc) if n.isdigit()]
+    except (OSError, ValueError, IndexError):
+        return None
+    uid = os.getuid() if uid is None else uid
+    ticks = ticks or os.sysconf("SC_CLK_TCK")
+    root = jobs.rstrip("/") + "/"
+    job_running = lock_held(lock, proc)
+    count, oldest = 0, None
+    for pid in pids:
+        d = os.path.join(proc, pid)
+        try:
+            if os.stat(d).st_uid != uid:
+                continue
+        except OSError:
+            continue      # it ended while we looked
+        stale = False
+        for link in ("cwd", "exe"):
+            try:
+                target = os.readlink(os.path.join(d, link))
+            except OSError:
+                continue
+            if not target.startswith(root):
+                continue
+            # the first name under jobs/ is the job. The kernel writes " (deleted)" after a path that is gone: when that is
+            # the job folder itself, the name read here has the suffix and is no folder, which is the right answer
+            job = os.path.join(jobs, target[len(root):].split("/")[0])
+            if not job_running or not os.path.isdir(job) or not os.path.exists(os.path.join(job, RUNNING)):
+                stale = True
+        if not stale:
+            continue
+        count += 1
+        try:
+            with open(os.path.join(d, "stat")) as fh:
+                # the command name, in brackets, may itself hold spaces and brackets: the fields are counted after its last one
+                start = int(fh.read().rsplit(")", 1)[1].split()[19])      # field 22, the start time in ticks since boot
+            age = max(0, int(uptime - start / ticks))
+            oldest = age if oldest is None else max(oldest, age)
+        except (OSError, ValueError, IndexError):
+            pass      # counted; its age is not known
+    return {"count": count, "oldest_s": oldest}
+
+
+def worker_health(argv, env=os.environ, disk_usage=shutil.disk_usage, proc="/proc", out=None):
+    """The box's side of `health`: one JSON line about its disk and its leftover processes. It takes no argument, reads
+    only the box's own settings, and creates, locks, removes and signals nothing."""
+    if argv:
+        return die(f"{HEALTH} takes no argument")
+    state = os.path.realpath(env.get("MUTBOX_STATE") or "/var/lib/mutbox")
+    jobs = os.path.join(state, "jobs")
+    at = jobs      # a box that never ran a job has no jobs folder yet: the nearest folder that exists is on its filesystem
+    while not os.path.isdir(at) and at != os.path.dirname(at):
+        at = os.path.dirname(at)
+    try:
+        total, _, free = disk_usage(at)
+    except OSError as e:
+        return die(f"cannot read the disk at {at}: {e.strerror or e}")
+    cap, floor, _ = job_budget(total, [], env)
+    report = {"disk": {"free_bytes": free, "jobs_bytes": folder_size(jobs), "cap_bytes": cap, "floor_bytes": floor},
+              "stale": stale_processes(jobs, os.path.join(state, "lock"), proc=proc)}
+    (out or sys.stdout).write(json.dumps(report) + "\n")
+    return 0
+
+
+def end_job_processes(job, proc="/proc"):
+    """Kill what a smoke job left running from its own folder (a working directory or an executable there): a command
+    that mutate runs under a time limit has its own process group, which a mutate that was told to stop does not end.
+    JOB is the resolved path recorded when the folder was made. It is compared as text and never resolved again, so a link
+    put in the folder's place later leads nowhere."""
+    for _ in range(3):
+        found = False
+        try:
+            pids = [n for n in os.listdir(proc) if n.isdigit() and int(n) != os.getpid()]
+        except OSError:
+            return
+        for pid in pids:
+            d = os.path.join(proc, pid)
+            try:
+                if os.stat(d).st_uid != os.getuid():
+                    continue
+                links = [os.readlink(os.path.join(d, link)) for link in ("cwd", "exe")]
+            except OSError:
+                continue
+            if any(t == job or t.startswith(job + "/") for t in links):
+                found = True
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
+        if not found:
+            return
+        time.sleep(0.1)
+
+
+def worker_smoke(argv):
+    """The box's side of the liveness check: one job like `worker`'s, on the box's own built-in fixture. It takes no argument
+    and reads nothing from the caller (stdin is left alone): the tree, the batch and the test command are SMOKE and
+    SMOKE_BATCH here, and the limit is SMOKE_LIMIT_S. It drops no other job's folder and makes no room, is not rerun with a
+    longer limit, and removes its own folder when it ends: after a verdict, an error, or the SIGTERM/SIGHUP of a caller
+    that gave up."""
+    if argv:
+        return die(f"{SMOKE_WORD} takes no argument")
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt      # as Ctrl-C ends a job: mutate is told to stop and ends its commands, then the folder goes
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    try:
+        return worker([], smoke=True)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as e:      # a full disk, most likely: said in one line, as an answer
+        return die(f"the smoke job could not run on this box: {e.strerror or e}")
+
+
+def box_name(transport):
+    """What a box is called in the report: its ssh alias when the transport is plainly `ssh [--] NAME worker`, else the command."""
+    if transport[0] == "ssh" and transport[-1] == "worker" and (len(transport) == 3 or (len(transport) == 4 and transport[1] == "--")):
+        return transport[-2]
+    return " ".join(transport)
+
+
+def last_line(data):
+    """The last line with anything on it of what a transport wrote to stderr, shortened, and with every character that is
+    not printable replaced by `?`: the box's own words, which must not drive the terminal they are shown on."""
+    lines = [ln.strip() for ln in os.fsdecode(bytes(data)).splitlines() if ln.strip()]
+    if not lines:
+        return "it said nothing"
+    return "".join(c if c.isprintable() else "?" for c in lines[-1][:200])
+
+
+def keep_tail(pipe, tail, keep=4096):
+    """Read PIPE to its end, keeping only its last KEEP bytes in TAIL: a transport's stderr, of any length."""
+    for chunk in iter(lambda: pipe.read1(65536), b""):
+        tail.extend(chunk)
+        del tail[:-keep]
+
+
+def ask(argv, limit, cap):
+    """Run ARGV with no input: (exit code, stdout, the tail of stderr). Late when it is still running after LIMIT seconds,
+    Flood when it writes more than CAP bytes to stdout; it is killed in both cases. OSError when it cannot be started."""
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, tail, flooded = bytearray(), bytearray(), []
+
+    def read_out():
+        for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+            if len(out) + len(chunk) > cap:
+                flooded.append(True)
+                proc.kill()
+                return
+            out.extend(chunk)
+    readers = [threading.Thread(target=read_out, daemon=True),
+               threading.Thread(target=keep_tail, args=(proc.stderr, tail), daemon=True)]
+    for t in readers:
+        t.start()
+    try:
+        rc = proc.wait(limit)
+    except subprocess.TimeoutExpired:
+        proc.terminate()      # a worker started on this machine gets to remove its smoke folder; an ssh client just ends
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise Late() from None
+    finally:
+        if proc.poll() is None:      # Ctrl-C
+            proc.kill()
+            proc.wait()
+        for t in readers:
+            t.join(5)
+    if flooded:
+        raise Flood()
+    return rc, bytes(out), bytes(tail)
+
+
+def read_report(text):
+    """The box's report, checked: ValueError unless it is exactly what `worker-health` prints, with no other key, every
+    figure a whole number from 0 to 2**63, and the stale part that or null. A box is not trusted to send that."""
+    def whole(v):
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= COUNT_MAX:
+            raise ValueError("not a count")
+        return v
+
+    def exactly(d, keys):
+        if not isinstance(d, dict) or sorted(d) != sorted(keys):
+            raise ValueError("not the keys of a report")
+        return d
+    try:
+        rep = exactly(json.loads(text), ("disk", "stale"))
+        disk = {k: whole(v) for k, v in exactly(rep["disk"], ("free_bytes", "jobs_bytes", "cap_bytes", "floor_bytes")).items()}
+        stale = rep["stale"]
+        if stale is not None:
+            exactly(stale, ("count", "oldest_s"))
+            stale = {"count": whole(stale["count"]), "oldest_s": None if stale["oldest_s"] is None else whole(stale["oldest_s"])}
+    except (RecursionError, OverflowError, MemoryError, TypeError, KeyError) as e:
+        raise ValueError(type(e).__name__) from None
+    return {"disk": disk, "stale": stale}
+
+
+def box_report(transport, limit):
+    """Ask one box for its report: (report, "ok", "") or (None, status, why)."""
+    if transport[-1] != "worker":
+        return None, "not-run", f"could not check: the transport does not end in `worker`, so it cannot be asked for `{HEALTH}`"
+    try:
+        rc, out, err = ask(transport[:-1] + [HEALTH], limit, REPORT_MAX)
+    except OSError as e:
+        return None, "no-answer", f"did not answer: {transport[0]} cannot be started ({e.strerror or e})"
+    except Late:
+        return None, "no-answer", f"did not answer: no report within {limit} s"
+    except Flood:
+        return None, "not-run", f"could not check: its report went past {REPORT_MAX // 1024} KB and was cut off"
+    if rc == 255:
+        return None, "no-answer", f"did not answer: {last_line(err)}"
+    if rc:
+        return None, "error", f"answered with an error: exit {128 - rc if rc < 0 else rc}: {last_line(err)}"
+    try:
+        return read_report(out), "ok", ""
+    except ValueError:
+        return None, "not-run", "could not check: its report is not one this mutbox can read"
+
+
+def disk_check(rep, status, why, min_free):
+    if rep is None:
+        return {"ok": False, "status": status, "free_bytes": None, "min_free_bytes": min_free, "jobs_bytes": None,
+                "cap_bytes": None, "detail": why}
+    d = rep["disk"]
+    need = d["floor_bytes"] if min_free is None else min_free
+    low, over = d["free_bytes"] < need, d["jobs_bytes"] > d["cap_bytes"]
+    detail = (f"{d['free_bytes'] / GB:.1f} GB free (at least {need / GB:.1f} GB), "
+              f"job folders {d['jobs_bytes'] / GB:.1f} GB of a {d['cap_bytes'] / GB:.1f} GB cap")
+    if low or over:
+        detail += ": " + " and ".join(w for w, on in (("too little free", low), ("job folders over the cap", over)) if on)
+    return {"ok": not (low or over), "status": "fail" if low or over else "ok", "free_bytes": d["free_bytes"],
+            "min_free_bytes": need, "jobs_bytes": d["jobs_bytes"], "cap_bytes": d["cap_bytes"], "detail": detail}
+
+
+def age(seconds):
+    """An age in its two largest units: 3d 4h, 1h 2m, 1m 0s, 5s."""
+    if seconds is None:
+        return "unknown"
+    parts = []
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        if parts or seconds >= size or unit == "s":
+            parts.append(f"{seconds // size}{unit}")
+            seconds %= size
+        if len(parts) == 2:
+            break
+    return " ".join(parts)
+
+
+def stale_check(rep, status, why):
+    if rep is None:
+        return {"ok": False, "status": status, "count": None, "oldest_s": None, "detail": why}
+    s = rep["stale"]
+    if s is None:
+        return {"ok": False, "status": "not-run", "count": None, "oldest_s": None,
+                "detail": "could not check: the box has no process table to read"}
+    n = s["count"]
+    detail = "none" if not n else (f"{n} process{'es' if n != 1 else ''} from job folders that are gone or finished; "
+                                   f"oldest {age(s['oldest_s'])}")
+    return {"ok": not n, "status": "fail" if n else "ok", "count": n, "oldest_s": s["oldest_s"], "detail": detail}
+
+
+def liveness(status, detail, verdict=None, seconds=None):
+    return {"ok": status == "ok", "status": status, "verdict": verdict, "seconds": seconds, "detail": detail}
+
+
+def smoke(transport, limit):
+    """Ask one box to run its own smoke job (`worker-smoke`: the word and nothing else is sent) and read the verdict."""
+    if transport[-1] != "worker":
+        return liveness("not-run", f"could not check: the transport does not end in `worker`, so it cannot be asked for `{SMOKE_WORD}`")
+    t0 = time.monotonic()
+    try:
+        rc, out, said = ask(transport[:-1] + [SMOKE_WORD], limit, ANSWER_MAX)
+    except OSError as e:
+        return liveness("no-answer", f"did not answer: {transport[0]} cannot be started ({e.strerror or e})")
+    except Late:
+        return liveness("no-answer", f"did not answer: no verdict within {limit} s")
+    except Flood:
+        return liveness("not-run", f"could not check: its answer went past {ANSWER_MAX // 1024} KB and was cut off")
+    took = round(time.monotonic() - t0, 1)
+    started = out.startswith(STARTED)
+    if not started and rc == 255:
+        return liveness("no-answer", f"did not answer: {last_line(said)}")
+    if not started and rc == BUSY:
+        return liveness("busy", "busy with a job, so no smoke job was run")
+    if rc < 0:
+        return liveness("error", f"answered with an error: the transport ended on signal {-rc}", None, took)
+    m = re.search(rb"^1/1 ([A-Z-]+)\b", out, re.M)
+    verdict = m.group(1).decode() if m else None
+    if verdict == "CAUGHT" and rc == 0:
+        return liveness("ok", f"smoke mutant CAUGHT in {took:.1f} s", verdict, took)
+    if verdict and verdict != "CAUGHT":
+        return liveness("wrong-verdict", f"wrong verdict: {verdict} where the smoke mutant must be CAUGHT", verdict, took)
+    return liveness("error", f"answered with an error: exit {rc}{' after its job started' if started else ''}: {last_line(said)}",
+                    verdict, took)
+
+
+def check_box(transport, min_free, limit):
+    rep, status, why = box_report(transport, limit)
+    host = {"host": box_name(transport), "ok": False, "disk": disk_check(rep, status, why, min_free),
+            "stale": stale_check(rep, status, why)}
+    if status == "no-answer":      # the same transport just failed to connect: a smoke job would only wait for the same refusal
+        host["liveness"] = liveness("no-answer", why)
+    else:
+        host["liveness"] = smoke(transport, limit)
+    host["ok"] = all(host[c]["ok"] for c in CHECKS)
+    return host
+
+
+def health(argv):
+    as_json, min_free, limit, i = False, None, HEALTH_LIMIT_S, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            as_json = True
+        elif a in ("--min-free-gb", "--timeout"):
+            if i + 1 >= len(argv):
+                return die(f"{a} wants a value\n{USAGE}")
+            v, i = argv[i + 1], i + 1
+            if a == "--timeout":
+                if not re.fullmatch(r"[1-9][0-9]{0,4}", v):
+                    return die("--timeout wants a whole number of seconds, 1 to 99999")
+                limit = int(v)
+            else:
+                try:
+                    gb = float(v)
+                except ValueError:
+                    gb = -1
+                if not 0 <= gb < float("inf"):
+                    return die("--min-free-gb wants a size in GB, 0 or more")
+                min_free = int(gb * GB)
+        else:
+            return die(f"health: unknown argument {a}\n{USAGE}")
+        i += 1
+    try:
+        boxes = transports()
+    except ValueError as e:
+        return die(f"{e}; no box was checked")
+    refused = other_home()
+    if refused:
+        return die(f"health could not run: {refused}")
+    hosts = []
+    for transport in boxes:
+        try:
+            hosts.append(check_box(transport, min_free, limit))
+        except KeyboardInterrupt:
+            return 130
+        except Exception as e:      # whatever a box sends, it is that box's trouble: the next one is still checked
+            why = f"could not check: {type(e).__name__}"
+            hosts.append({"host": box_name(transport), "ok": False, "disk": disk_check(None, "not-run", why, min_free),
+                          "stale": stale_check(None, "not-run", why), "liveness": liveness("not-run", why)})
+    statuses = [h[c]["status"] for h in hosts for c in CHECKS]
+    code = (1 if any(s in FAILED for s in statuses) else 2 if any(s not in ("ok", "busy") for s in statuses)
+            else BUSY if "busy" in statuses else 0)
+    if as_json:
+        print(json.dumps({"ok": code == 0, "exit": code, "hosts": hosts}))
+        return code
+    for h in hosts:
+        own = [h[c]["status"] for c in CHECKS]
+        print(f"{h['host']}: " + ("ok" if h["ok"] else "FAIL" if any(s in FAILED for s in own) else
+                                  "NOT CHECKED" if any(s not in ("ok", "busy") for s in own) else "BUSY"))
+        for c in CHECKS:
+            word = "ok" if h[c]["ok"] else "FAIL" if h[c]["status"] in FAILED else "--"
+            print(f"  {c:<9} {word:<5} {h[c]['detail']}")
+    return code
+
+
 def main(argv):
     if argv in (["-h"], ["--help"]):
         sys.stdout.write(USAGE + "\n")
@@ -564,6 +1067,12 @@ def main(argv):
         return run(argv[1:])
     if argv[:1] == ["worker"]:
         return worker(argv[1:])
+    if argv[:1] == ["health"]:
+        return health(argv[1:])
+    if argv[:1] == [HEALTH]:
+        return worker_health(argv[1:])
+    if argv[:1] == [SMOKE_WORD]:
+        return worker_smoke(argv[1:])
     return die(USAGE)
 
 

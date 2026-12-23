@@ -5,7 +5,7 @@ then puts the file back byte for byte, whatever happens (exit, Ctrl-C, a crash i
   CAUGHT    CMD failed with the change in: the tests see this behaviour. Exit 0.
   SURVIVED  CMD passed with the change in: nothing checks it. Exit 1.
   FLAKY (--batch only) CMD failed with the change in and failed again on an unchanged rerun (a flaky test, a rerun killed by --timeout or one that could not start): the failure is not a catch. Counted as not run, exit 2.
-  UNRESOLVED (--shards only) a catch by --timeout that was killed by it again when run alone: the suite never said the change was noticed. Exit 2.
+  UNRESOLVED (--shards only) a catch by --timeout that was killed by it again when run alone, or whose serial re-check did not happen (its baseline was red, it crashed): the suite never said the change was noticed. Exit 2.
   NO-COVERAGE (--batch only) no test ran the changed line, so nothing was run: counted as survived. Exit 1.
   Exit 2 is a usage problem (FILE unreadable or not writable, OLD empty, OLD or NEW not encodable as UTF-8, OLD
   missing, or present more than once without --all; nothing is run),
@@ -29,7 +29,7 @@ then puts the file back byte for byte, whatever happens (exit, Ctrl-C, a crash i
   mutate --isolate --shards N --batch FILE.json [-- CMD...]   the same, N mutations at a time
   mutate --batch FILE.json --report OUT.sarif [-- CMD...]   also write the mutants nothing caught as a SARIF 2.1.0 file
   mutate --assertion-only FILE OLD NEW -- CMD...   CAUGHT only if the test failed on an assertion
-  (--timeout, --batch, --report, --isolate, --shards, --allow-conflicts, --link-env, --limits, --no-coverage-map, --per-test, --assertion-only and -a may come in any order before the `--`)
+  (--timeout, --batch, --report, --isolate, --shards, --cores, --allow-conflicts, --link-env, --limits, --no-coverage-map, --per-test, --assertion-only and -a may come in any order before the `--`)
 
 --batch takes a JSON list of {"file", "old", "new", "line"?, "all"?, "id"?, "label"?, "cmd"?}. It runs each
 distinct CMD once unchanged (a red or unrunnable one refuses the whole batch), then once per mutation,
@@ -108,7 +108,9 @@ count as reaching the line, so with --per-test a mutation only such a test catch
 it), one killed by a signal, and one that exec()s: a line only such a child runs reads NO-COVERAGE, so pass --no-coverage-map
 for such a suite. With --shards each worker traces in its own copy, so the trace costs one extra run per worker.
 For jest and vitest a line run only by a child process (a test that spawns `node cli.js`) is not instrumented and reads NO-COVERAGE, and so does a
-line whose transform has no source map; pass --no-coverage-map for such a suite. A coverage threshold in the runner's config fails every per-file
+line whose transform has no source map. When one test file runs the line itself without checking it and another would catch the mutation only
+through a child process, only the first file runs and the mutation reads SURVIVED. Pass --no-coverage-map for such a suite.
+In the runs mutate builds, a vitest command's own flags follow its test files (`vitest run a.test.js --silent`). A coverage threshold in the runner's config fails every per-file
 coverage run, and the batch then runs whole.
 Flake guard (--batch): each CAUGHT (not a --timeout kill) is followed by one run of CMD on the unchanged file; if that fails too the mutation is printed
 FLAKY, counted in "not run", reported like NOT-RUN and never stored in the verdict cache. A survivor or a cached verdict costs no extra run: a suite pays one extra run per fresh catch. Single mode already
@@ -160,8 +162,14 @@ before its first mutation, all at the same time: a red baseline in any worker re
 run again, alone and in turn, before it is reported, and so is one CAUGHT only by --timeout (a CMD at the limit
 when N run at once may pass alone). A survivor that the serial re-run catches is printed CAUGHT with "serial re-check"
 in its brackets; a timeout catch that passes alone is printed SURVIVED with "serial re-check" and says the timeout
-did not repeat; a timeout catch that repeats alone is printed UNRESOLVED (\"the timeout repeated alone\"), counted apart (\", N unresolved\" ends the summary only when N > 0), and makes the run exit 2: the suite never said the change was noticed. The re-run has MUTBOX_WORKER=0, and when it cannot run (red
-baseline, a crash) stderr says so and the lines stay as the shards found them. Any other CAUGHT is not re-run: a
+did not repeat; a timeout catch that repeats alone is printed UNRESOLVED (\"the timeout repeated alone\"), counted apart (\", N unresolved\" ends the summary only when N > 0), and makes the run exit 2: the suite never said the change was noticed. A timeout catch, or a survivor, that reads NOT-RUN or FLAKY alone is printed as that, with "serial re-check": the run alone did not judge it.
+The re-run has MUTBOX_WORKER=0, and when it cannot run (red
+baseline, a crash) stderr says so, the survivors stay as the shards found them and every timeout catch is printed UNRESOLVED
+("the serial re-check could not run"): the run exits 2, never 0 on a catch that only the timeout made. With a verdict cache
+(MUTATE_VERDICT_CACHE) no shard worker stores a SURVIVED, and the re-run reads nothing from the cache: it runs, and stores what it finds.
+The parent takes verdict lines only from a worker that finished its batch: a worker ends its output with a line carrying a
+value made for this run, so lines a test command printed (a red baseline shows CMD's last lines) are never read as verdicts.
+MUTATE_SHARD_ROLE is internal: mutate sets it for its workers and removes it before any CMD runs; do not set it. Any other CAUGHT is not re-run: a
 worker that failed only because another worker disturbed it would read as caught, so give a suite that uses a
 fixed port or database its worker number. Workers share the ignored directories (dist/, coverage/, caches) that
 --isolate links, so a suite that writes there can disturb another worker, and its baseline need not show it. A
@@ -171,6 +179,9 @@ file or directory such as dist/, which --isolate links to the real tree, or a sy
 copy keeps pointing at the real tree) refuses the run: exit 2, naming the entry, nothing run, because every worker would
 edit that one file at once; run such a batch without --shards. A link with a relative target that stays in the tree is taken. A signal (Ctrl-C, SIGTERM)
 acts once: a second one while the copies are being taken down is ignored, so that it cannot cut the removal short.
+More workers than the machine has idle cores are lowered to that number (the cpus less the 1-minute load, at least 1, or MUTATE_FREE_CORES),
+and stderr says "--shards N lowered to K (free cores: K)". --cores K (with --shards) gives that number instead of reading it: for a caller
+that read the idle cores itself and sized its --timeout for the workers they allow (mutate-job does), so that the run has exactly those.
 
 --assertion-only (single mutation only; CMD must print a jest or vitest `--json` report on stdout): a
 non-zero CMD is not always a test noticing the change. The report says why, and the verdict is
@@ -199,6 +210,8 @@ CANNOT_RUN = (126, 127)   # the shell's "not executable" and "not found": CMD ne
 _restore_now = [None]     # restores the file that is currently mutated; the signal handlers call it
 _timeout = [None]         # seconds CMD may run (--timeout); None = no limit
 _allow_conflicts = [False]   # --allow-conflicts: snapshot a tree with unmerged paths anyway (--isolate)
+# "shard" or "recheck" in a --shards worker, then ":" and this run's token (see _worker); popped: CMD never sees either
+_shard_role = os.environ.pop("MUTATE_SHARD_ROLE", "").partition(":")[::2]
 _link_env = [False]          # --link-env: put env files into the --isolate copy (left out otherwise)
 
 # --assertion-only: verdict -> exit code (CAUGHT and SURVIVED keep their usual 0 and 1)
@@ -976,7 +989,9 @@ def _select(m, data, shape, cov):
 _JS_SOURCE = re.compile(r"\.(?:[cm]?[jt]s|[jt]sx)\Z")
 _JS_RUNNER = re.compile(r"(?:jest|vitest)\Z")
 # Flags that leave the set of tests alone. Any other (-t, --testPathPattern, --changedSince, --shard, --config, --project ...) could change
-# which tests exist or take a value that reads as a file, so such a command runs whole.
+# which tests exist or take a value that reads as a file, so such a command runs whole. The list is both runners' together: jest has no
+# --run, and vitest has only --silent --no-cache --run --passWithNoTests, so a flag the runner does not have is a red baseline before
+# any coverage run. For jest all eight are booleans. vitest's --silent takes a value and refuses a test file as one: see _js_argv.
 _JS_FLAGS = {"--runInBand", "-i", "--ci", "--silent", "--no-cache", "--forceExit", "--verbose", "--run", "--passWithNoTests"}
 
 _VITEST_OTHER = {"watch", "dev", "related", "bench", "list", "typecheck", "init"}     # subcommands that are not a test run
@@ -1010,8 +1025,14 @@ def _js_shape(cmd):
     return vars_, prefix, names, sh, runner, opts
 
 def _js_argv(shape, extra, names):
+    """SHAPE's command for the test files NAMES, the options EXTRA last. A test file after EXTRA would be lost: jest reads every
+    word after --coverageReporters (also written --coverageReporters=json) as one more reporter and, left with no test file, runs every
+    suite. A bare `--` before the files is no way out: vitest does not read the words after it as test files, and runs every suite too.
+    For vitest the files also come before the command's own flags: `--silent FILE` is refused ("Unexpected value"), `FILE --silent` is not."""
     _, prefix, _, _, runner, opts = shape
-    return [*prefix, *(["run"] if runner == "vitest" and "run" not in prefix else []), *opts, *extra, *names]
+    if runner == "vitest":
+        return [*prefix, *(["run"] if "run" not in prefix else []), *names, *opts, *extra]
+    return [*prefix, *opts, *names, *extra]
 
 def _js_rebuild(shape, names):
     argv = _js_argv(shape, [], names)
@@ -1135,7 +1156,9 @@ class _VerdictCache:
     mutated one, the environment) is not in the key: that is why the cache is off unless asked for."""
     def __init__(self, directory, top, tests):
         self.dir, self.top, self.tests = directory, top, tests
-        self.write_survivors = os.environ.get("MUTBOX_WORKER", "0") == "0"    # see put()
+        role = _shard_role[0]
+        self.write_survivors = role != "shard" and os.environ.get("MUTBOX_WORKER", "0") == "0"    # see put()
+        self.reads = role != "recheck"      # see get()
 
     def key(self, m, data, cmd):
         where = os.path.relpath(os.path.realpath(m.file), os.path.realpath(self.top))      # the same in every --isolate copy
@@ -1143,9 +1166,16 @@ class _VerdictCache:
         return hashlib.sha256(text.encode()).hexdigest()
 
     def get(self, key):
+        """The stored (kind, exit), or None. The serial re-check reads nothing: it is there to run, and a catch a shard worker
+        stored in this same run was made under load. A CAUGHT by the timeout is never stored, so one found here (another
+        version's, a hand edit) is not read: it would skip the re-check a timeout catch must have."""
+        if not self.reads:
+            return None
         try:
             with open(os.path.join(self.dir, key + ".json")) as fh:
                 got = json.load(fh)
+            if got["kind"] == "CAUGHT" and got["exit"] == TIMED_OUT:
+                return None
             if got["kind"] in ("CAUGHT", "SURVIVED") and isinstance(got["exit"], int) and not isinstance(got["exit"], bool):
                 return got["kind"], got["exit"]
         except (OSError, ValueError, KeyError, TypeError):
@@ -1153,8 +1183,9 @@ class _VerdictCache:
         return None
 
     def put(self, key, kind, code):
-        """A --shards worker (MUTBOX_WORKER other than 0) stores no SURVIVED: a worker disturbed by the others can read one that the
-        serial re-check, which is worker 0, would catch, and that re-check must run, not read the worker's verdict back."""
+        """A --shards worker stores no SURVIVED, whatever its number: a worker disturbed by the others can read one that the
+        serial re-check would catch, and that re-check must run, not read the worker's verdict back. The re-check and a plain
+        run do store one (a run that was given a MUTBOX_WORKER other than 0 from outside is taken for a worker, as before)."""
         if kind == "SURVIVED" and not self.write_survivors:
             return
         try:
@@ -1294,6 +1325,8 @@ def batch(spec, cmd, remap=None):
             if key:
                 cache.put(key, "SURVIVED", 0)
     print(f"{caught} caught, {survived} survived, {not_run} not run")
+    if _shard_role[1]:
+        print(_DONE + _shard_role[1])       # to the parent of a --shards run: every line above is this worker's own (see _verdicts)
     for m, was in zip(items, originals):
         m.file = was
     write_report(items, verdicts)
@@ -1614,6 +1647,7 @@ def isolated_batch(spec, cmd):
 
 _VERDICT = re.compile(r"(\d+)/\d+ (CAUGHT|SURVIVED|NOT-RUN|FLAKY|UNRESOLVED|NO-COVERAGE) (.*)\Z", re.S)
 _SUMMARY = re.compile(r"\d+ caught, \d+ survived, \d+ not run\Z")
+_DONE = "mutate: worker done "      # then the run's token: the last line of a --shards worker that finished its batch
 
 def _in_own_copy(top, file_):
     """Does each --isolate copy hold its own FILE? True for a file in the tree that is tracked or untracked (both are copied
@@ -1639,9 +1673,11 @@ def _in_own_copy(top, file_):
     ignored = _git(["check-ignore", "-q", "--", real[len(root):]], cwd=top)
     return ignored.returncode == 1           # 0 = ignored, anything else (128: git failed) is not a yes
 
-def _worker(k, slice_file, cmd, workdir, rev, number=None):
+def _worker(k, slice_file, cmd, workdir, rev, token, number=None):
     """Start one `mutate --isolate --batch SLICE` worker with its own TMPDIR and worker number (K, or NUMBER for the
-    re-check, which runs alone and so takes 0: a suite that adds the number to a port needs a whole number)."""
+    re-check, which runs alone and so takes 0: a suite that adds the number to a port needs a whole number). Shard worker 0
+    and the re-check share that number, so MUTATE_SHARD_ROLE says which one this is, and carries TOKEN, which the worker
+    prints on its last line when its batch is done (see _verdicts); the worker pops the variable before any CMD runs."""
     wd = os.path.join(workdir, f"w{k}")
     os.makedirs(os.path.join(wd, "tmp"))
     argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.realpath(__file__), "--isolate"]   # a worker runs as isolated as this one (mutbox's -I)
@@ -1654,8 +1690,9 @@ def _worker(k, slice_file, cmd, workdir, rev, number=None):
     if _link_env[0]:
         argv += ["--link-env"]
     argv += ["--batch", slice_file] + (["--", *cmd] if cmd else [])
-    env = {**os.environ, "MUTBOX_WORKER": str(k if number is None else number), "TMPDIR": os.path.join(wd, "tmp"), "MUTATE_ISOLATE_REV": rev}
-    outf, errf = open(os.path.join(wd, "out"), "w+"), open(os.path.join(wd, "err"), "w+")
+    env = {**os.environ, "MUTBOX_WORKER": str(k if number is None else number), "TMPDIR": os.path.join(wd, "tmp"), "MUTATE_ISOLATE_REV": rev,
+           "MUTATE_SHARD_ROLE": ("shard" if number is None else "recheck") + ":" + token}
+    outf, errf = tempfile.TemporaryFile("w+"), tempfile.TemporaryFile("w+")     # no name: its last line (see _verdicts) is not CMD's to find
     proc = subprocess.Popen(argv, cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env)
     _children.append(proc)
     return proc, outf, errf
@@ -1671,12 +1708,15 @@ def _finish(worker):
         f.close()
     return rc, texts[0], texts[1]
 
-def _verdicts(out):
-    """The worker's verdict lines as [(kind, rest)] in its own order, or None when it never reached its summary."""
+def _verdicts(rc, out, token):
+    """The worker's verdict lines as [(kind, rest)] in its own order, or None when it did not finish its batch: its exit code
+    is not one a finished batch has, or its output does not end with its summary and then the done line with this run's
+    TOKEN. A red baseline prints CMD's last lines to the same stdout, and they can look like verdict lines and a summary
+    (a CMD that runs mutate itself); CMD never sees the token, so only the worker's own end can carry it."""
     lines = out.splitlines()
-    if not lines or not _SUMMARY.match(lines[-1]):
+    if rc not in (0, 1, 2) or len(lines) < 2 or lines[-1] != _DONE + token or not _SUMMARY.match(lines[-2]):
         return None
-    return [(m.group(2), m.group(3)) for m in map(_VERDICT.match, lines[:-1]) if m]
+    return [(m.group(2), m.group(3)) for m in map(_VERDICT.match, lines[:-2]) if m]
 
 def free_cores():
     """Cores the shards may use: MUTATE_FREE_CORES when set (tests, or a box with a fixed share), else the cpus less the
@@ -1690,6 +1730,11 @@ def free_cores():
     except OSError:
         return os.cpu_count() or 1
 
+def effective_shards(requested, entries, free):
+    """Workers a --shards REQUESTED run of ENTRIES entries has on FREE idle cores: the least of the three. The one place the rule
+    lives: mutate-job sizes its timeout from this function, so the timeout it sets is the one for the workers that run."""
+    return min(requested, entries, free)
+
 def _refuse_unshardable(top, items):
     """2 (after saying why) when an entry's file cannot be edited in each worker's own copy, else None."""
     for i, m in enumerate(items, 1):
@@ -1699,8 +1744,9 @@ def _refuse_unshardable(top, items):
             return 2
     return None
 
-def sharded_batch(spec, cmd, n):
-    """--shards N: the isolated batch, run by N workers at once, printed as the serial run prints it."""
+def sharded_batch(spec, cmd, n, cores=None):
+    """--shards N: the isolated batch, run by N workers at once, printed as the serial run prints it. CORES (--cores) stands for the
+    idle cores when the caller has read them itself."""
     try:
         items = load_batch(spec)
     except ValueError as e:
@@ -1712,10 +1758,10 @@ def sharded_batch(spec, cmd, n):
     with open(spec) as fh:
         raw = json.load(fh)
     total, n = len(raw), min(n, len(raw))
-    free, lowered = free_cores(), False
-    if n > free:      # more workers than idle cores slow every run and time out mutations that are not hung
+    free, lowered = free_cores() if cores is None else cores, False
+    if effective_shards(n, total, free) < n:      # more workers than idle cores slow every run and time out mutations that are not hung
         sys.stderr.write(f"mutate: --shards {n} lowered to {free} (free cores: {free})\n")
-        n, lowered = free, True
+        n, lowered = effective_shards(n, total, free), True
     top = _git(["rev-parse", "--show-toplevel"])
     if top.returncode:
         sys.stderr.write("mutate: --isolate needs a git working tree here (it copies it); nothing was run\n"); return 2
@@ -1738,20 +1784,21 @@ def sharded_batch(spec, cmd, n):
     if refused:
         return refused
     workdir = tempfile.mkdtemp(prefix="mutate-shards-")
+    token = os.urandom(16).hex()
     try:
         workers = []
         for k in range(n):
             slice_file = os.path.join(workdir, f"slice{k}.json")
             with open(slice_file, "w") as fh:
                 json.dump(raw[k::n], fh)
-            workers.append(_worker(k, slice_file, cmd, workdir, rev))
+            workers.append(_worker(k, slice_file, cmd, workdir, rev, token))
         done = [_finish(w) for w in workers]
         for k, (rc, out, err) in enumerate(done):
             if rc == 3:
                 sys.stderr.write(err or out); return 3
         results, refused, refused_rc = {}, [], []
         for k, (rc, out, err) in enumerate(done):
-            got = _verdicts(out)
+            got = _verdicts(rc, out, token)
             if got is None:
                 why = "\n".join(x for x in (_tail(subprocess.CompletedProcess([], 0, out)), err.strip()) if x)   # CMD's last lines, then mutate's reason
                 refused.append(f"mutate: shard {k} of {n} refused:\n" + (why or f"exit {rc}")); refused_rc.append(rc)
@@ -1772,8 +1819,8 @@ def sharded_batch(spec, cmd, n):
             again = os.path.join(workdir, "again.json")
             with open(again, "w") as fh:
                 json.dump([raw[i - 1] for i in again_ids], fh)
-            rc, out, err = _finish(_worker("again", again, cmd, workdir, rev, number=0))
-            got = _verdicts(out)
+            rc, out, err = _finish(_worker("again", again, cmd, workdir, rev, token, number=0))
+            got = _verdicts(rc, out, token)
             if rc == 3:
                 sys.stderr.write(err or out); return 3
             if got and len(got) == len(again_ids):
@@ -1790,10 +1837,20 @@ def sharded_batch(spec, cmd, n):
                         else:
                             # killed in its shard (N suites at once), failed on its own: the suite noticed it
                             results[i] = ("CAUGHT", rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
+                    elif kind in ("NOT-RUN", "FLAKY") or was == "CAUGHT":
+                        # the run alone did not judge it (it could not run, or the unchanged tree failed too): a kill by the timeout
+                        # under load is no catch to keep, and a pass under load is what the re-check was there to confirm
+                        results[i] = (kind, rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
             else:
+                # every CAUGHT in again_ids is a catch by the timeout: with no run alone, the suite never said it noticed
+                killed = [i for i in again_ids if results[i][0] == "CAUGHT"]
+                for i in killed:
+                    results[i] = ("UNRESOLVED", results[i][1][:-1] + "; the serial re-check could not run)")
                 why = "\n".join(x for x in (_tail(subprocess.CompletedProcess([], 0, out)), err.strip()) if x) or f"exit {rc}"
+                shown = "they are shown as the shards found them" if not killed else (
+                    f"{len(killed)} caught only by the timeout {'is' if len(killed) == 1 else 'are'} shown UNRESOLVED, the rest as the shards found them")
                 sys.stderr.write(f"mutate: the serial re-check of {len(again_ids)} mutation{'' if len(again_ids) == 1 else 's'} could not run; "
-                                 f"they are shown as the shards found them:\n{why}\n")
+                                 f"{shown}:\n{why}\n")
         counts = {"CAUGHT": 0, "SURVIVED": 0, "NOT-RUN": 0, "FLAKY": 0, "UNRESOLVED": 0, "NO-COVERAGE": 0}
         for i in sorted(results):
             kind, rest = results[i]
@@ -1965,10 +2022,10 @@ def main(argv):
     # Flags come before `--` in any order: --timeout SECS, --batch FILE.json, --check FILE.json, -a/--all,
     # --assertion-only.
     # What is left is FILE OLD NEW.
-    batch_file = check_file = shards = report = None
+    batch_file = check_file = shards = report = cores = None
     all_ = assertion_only = isolate = limits = no_cov = judge = per_test = False
     while head:
-        if head[0] in ("--timeout", "--batch", "--check", "--shards", "--report"):
+        if head[0] in ("--timeout", "--batch", "--check", "--shards", "--cores", "--report"):
             if len(head) < 2:
                 sys.stderr.write(f"mutate: {head[0]} wants a value\n"); return 2
             if head[0] == "--report":
@@ -1984,6 +2041,13 @@ def main(argv):
                         raise ValueError
                 except ValueError:
                     sys.stderr.write("mutate: --shards wants a whole number of at least 1\n"); return 2
+            elif head[0] == "--cores":
+                try:
+                    cores = int(head[1])
+                    if cores < 1:
+                        raise ValueError
+                except ValueError:
+                    sys.stderr.write("mutate: --cores wants a whole number of at least 1\n"); return 2
             else:
                 try:
                     _timeout[0] = float(head[1])
@@ -2027,6 +2091,8 @@ def main(argv):
         sys.stderr.write("mutate: --assertion-only works on a single mutation (FILE OLD NEW -- CMD), not with --batch or --check\n"); return 2
     if shards is not None and not (isolate and batch_file is not None and check_file is None):
         sys.stderr.write("mutate: --shards works with --isolate --batch FILE.json only (each worker needs its own copy of the tree)\n"); return 2
+    if cores is not None and shards is None:
+        sys.stderr.write("mutate: --cores works with --shards only (it is the idle cores the shards are lowered to)\n"); return 2
     if isolate and batch_file is None:
         sys.stderr.write("mutate: --isolate works with --batch FILE.json only\n"); return 2
     if _allow_conflicts[0] and not isolate:
@@ -2075,7 +2141,7 @@ def main(argv):
                                  + "; nothing was run\n")
                 return 2
         if isolate and shards and shards > 1:
-            return sharded_batch(batch_file, cmd, shards)
+            return sharded_batch(batch_file, cmd, shards, cores)
         return isolated_batch(batch_file, cmd) if isolate else batch(batch_file, cmd)
     if not cmd:
         sys.stderr.write(__doc__); return 2

@@ -62,6 +62,28 @@ class ForcedCommand(unittest.TestCase):
             self.assertIn("only `worker [--shards N] [--timeout S]`", r.stderr)
             self.assertFalse(os.path.exists(self.log), original)
 
+    def test_the_health_requests_are_two_fixed_words_with_nothing_after_them(self):
+        for word in ("worker-health", "worker-smoke"):
+            r = self.forced(word)
+            self.assertEqual(r.returncode, 7, r.stderr)
+            self.assertEqual(self.argv(), [word])
+            os.unlink(self.log)
+            for original in (f"{word} x", f"{word} --json", f"{word} --shards 2", f"{word} --timeout 5", f"{word} ", f" {word}",
+                             f"{word}\n", f"\n{word}", f"{word};id", f"{word} /etc", word[7:], word.replace("-", " "),
+                             word + "y", word.upper(), f"worker --shards 2 {word}", f"{word} worker", "worker-health worker-smoke",
+                             "worker-", "worker-run"):
+                r = self.forced(original)
+                self.assertEqual(r.returncode, 126, repr(original))
+                self.assertIn("`worker-health` or `worker-smoke` is allowed", r.stderr)
+                self.assertFalse(os.path.exists(self.log), repr(original))
+
+    def test_only_ascii_digits_are_numbers(self):
+        for original in ("worker --shards \u0663", "worker --timeout \u0666\u0660", "worker --shards 1\u0663",
+                         "worker --shards \uff13 --timeout 5"):
+            r = self.forced(original)
+            self.assertEqual(r.returncode, 126, ascii(original))
+            self.assertFalse(os.path.exists(self.log), ascii(original))
+
 
 class Installer(unittest.TestCase):
     def run_install(self, **env):

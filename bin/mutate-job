@@ -12,14 +12,20 @@ One detached job for a mutation batch, so whoever asked for it waits in a few lo
 never polls (a model that waits with sleep/tail loops spends a turn per poll: one gate agent used 582).
 
 `gate` checks the batch (`mutate --check`), times a baseline for each distinct test command the batch uses (the --cmd, and each entry's own "cmd"), two runs of each,
-sets the per-mutation timeout from the slowest run (max(60, ceil(3 x slowest baseline)) s, widened by half per extra shard, or --timeout, rounded up to whole seconds: the mutation box's forced command takes an integer), then runs the batch in the background (on the mutation box through `mutbox run` when DIR is the git top and the
+sets the per-mutation timeout from the slowest run (max(60, ceil(3 x slowest baseline)) s, widened by half per extra worker the run has, or --timeout, rounded up to whole seconds: the mutation box's forced command takes an integer), then runs the batch in the background (on the mutation box through `mutbox run` when DIR is the git top and the
 box answers, else `mutate --isolate [--shards N] --batch` here; MUTATE_JOB_MUTBOX=off keeps it here), and waits up to --max-wait seconds (default 100) for it. The job outlives this call.
+The workers are not the --shards asked for: a run on k workers has the timeout, and so the default job cap, of a request for k shards, never less.
+A run here reads this machine's idle cores once (the cpus less the 1-minute load, or MUTATE_FREE_CORES), sizes the timeout for the workers they
+allow (the least of --shards, the entries and the idle cores) and gives mutate that reading (`--cores`), so the run has those workers
+whatever the load does meanwhile: `--shards 4` on a busy machine with one idle core gets the 1-shard timeout and cap. On the mutation box the
+worker lowers the shards to the box's own idle cores, which are not known here, so that run is sized for the most workers it could have
+(the least of --shards and the entries); when it falls back to a run here, the timeout and the cap are sized again for this machine.
 With neither MUTBOX_TRANSPORT nor MUTBOX_HOSTS set, the box is `ssh mutbox-worker`: when ssh_config and DNS give that
 name no address (and no proxy would resolve it), the run stays here without trying ssh and `boxNote` says so.
 
 Output: one JSON line, for a script or an agent to read:
-  {"file", "total", "caught", "survived", "notRun", "unresolved" (killed by --timeout and again alone: neither caught nor survived; exit 2), "reused" (how many verdicts --cache took from the cache instead of running; 0 without it), "survivors": [{"id", "line"}], "restored", "problem",
-   "exit", "job", "shards", "shardsEffective" (what mutate ran: lower than shards when the machine had fewer idle cores), "shardsNote" ("" or why), "timeoutS", "baselineS", "wallS", "notRunLines", "ranOn": "mutbox"|"local" (null when the job died), "boxNote" (only when the box did not run it: "mutbox skipped: why", or after a fallback the box's own words, 300 characters),
+  {"file", "total", "caught", "survived", "notRun", "unresolved" (killed by --timeout and again alone, or the run alone could not start: neither caught nor survived; exit 2), "reused" (how many verdicts --cache took from the cache instead of running; 0 without it), "survivors": [{"id", "line"}], "restored", "problem",
+   "exit", "job", "shards", "shardsEffective" (the workers the run had: lower than shards when the machine had fewer idle cores or the batch fewer entries. "timeoutS" and the default "jobCapS" are sized for the workers known when the timeout was set: for a run here that is shardsEffective; for a box run it is the most the box could use, the least of shards and the entries, so when the box says it lowered them shardsEffective drops and timeoutS stays at that upper bound), "shardsNote" ("" or why), "timeoutS", "baselineS", "wallS", "notRunLines", "ranOn": "mutbox"|"local" (null when the job died), "boxNote" (only when the box did not run it: "mutbox skipped: why", or after a fallback the box's own words, 300 characters),
    "queuedS", "queuedBehind" (only after a wait for the heavy lock: seconds waited, and who held it when the wait began),
    "lane": "light"|"heavy" and "laneWhy" (light skipped the heavy lock, below),
    "jobCapS" (the mutate phase's cap in seconds), "fallbackCapS" (only after a box run fell back here: the seconds of it the local run got), "lockHeldBy" (only when the lock was held at the start and the batch went to the box without queueing)}
@@ -33,7 +39,7 @@ Output: one JSON line, for a script or an agent to read:
   (the BAD lines of `mutate --check`; with --limits, `mutate --check --limits` also refuses a batch of more than 18 entries, two entries
   on one line, or a test command that runs the full suite, as a "check:" problem naming --limits, before any baseline), a red baseline (the job runs each command's baseline twice and sizes the timeout from the slowest run; a problem names the command when the batch has more than one, and a problem in a command's second run says "(second run)"), a baseline killed by --timeout, or by MUTATE_JOB_BASELINE_MAX (default 3600 s per baseline run, mutate-job's own, so not with --timeout; "baseline timed out (infra, nothing tested)", as mutate's exit 9: not a red suite), a baseline that could not run (exit 126 or 127: the
   sandbox or the command could not start), a baseline killed (exit 137) twice running: "killed-by-memory", a mutate refusal, "cancelled", "job died".
---job-cap S (or MUTATE_JOB_CAP) limits the mutate phase (default ceil(1.5 x entries x timeoutS) + 300 s, not divided by --shards, since mutate lowers them to the idle cores at run time; one clock for the whole phase, so a mutbox run that falls back to a local one leaves the local run only what is left, a wait for the heavy lock on that fallback not counted; it starts at the batch,
+--job-cap S (or MUTATE_JOB_CAP) limits the mutate phase (default ceil(1.5 x entries x timeoutS) + 300 s, not divided by the shards: they count only through timeoutS, which is sized for the workers the run has, not the --shards asked for; one clock for the whole phase, so a mutbox run that falls back to a local one leaves the local run only what is left, a wait for the heavy lock on that fallback not counted; it starts at the batch,
 not in the queue or the baseline): past it mutate's whole process group (its own session) gets SIGTERM (it restores its file), SIGKILL after 30 s (MUTATE_JOB_KILL_GRACE; a value that is not a number means 30), the heavy lock is freed and the job
 ends exit 2 "job timed out (infra, nothing tested)" with every count 0 (a mutation killed by the cap would read CAUGHT), or exit 3 when the file was not restored. A cancel stops mutate the same way but ends 130.
 --cache gives the run a verdict cache: MUTATE_VERDICT_CACHE=<DIR's git common dir>/bugbait-verdicts, so every worktree of the clone shares it.
@@ -405,8 +411,9 @@ def run_capped(cmd, cwd, env, cap, cancelled=(), pidfile=None):
 # ── the whole-job cap on the mutate phase ───────────────────────────
 
 def default_job_cap(n, timeout_s):
-    """Seconds the mutate phase may run: 1.5 x the worst case (every one of N mutations hits its own timeout, one at a time: mutate lowers
-    --shards to the idle cores at run time, so the requested shards say nothing about the real speed) + 300. A guard against hangs, not a tight bound."""
+    """Seconds the mutate phase may run: 1.5 x the worst case (every one of N mutations hits its own timeout, one at a time: the cap
+    is not divided by the shards, whose only part in it is the one they have in TIMEOUT_S, sized for the workers the run has) + 300.
+    A guard against hangs, not a tight bound."""
     return math.ceil(1.5 * n * timeout_s) + 300
 
 
@@ -526,9 +533,37 @@ def timeout_for(baseline_s, shards=1):
     """Per-mutation timeout: 3 x the baseline, at least 60 s (a hung CMD is killed and counts as caught). The old 15 s floor
     gave a 5 s suite 15 s, and a loaded box killed mutations that were not hung.
     N shards share the machine, so each run is slower than the serial baseline (a heavy suite missed a 41 s
-    limit, its baseline in each of 4 shards killed): scale it by 1 + (shards - 1) / 2, so 2 shards get 1.5x."""
+    limit, its baseline in each of 4 shards killed): scale it by 1 + (shards - 1) / 2, so 2 shards get 1.5x.
+    SHARDS is the workers the run has (shards_for), not the --shards asked for: mutate lowers those to the idle cores, and a
+    timeout sized for 4 workers on a run that has 1 lets a hung batch hold the heavy lock 2.5 times longer than it needs.
+    It never shrinks as SHARDS grows, so a timeout sized for at least the workers that run is long enough."""
     base = max(timeout_floor(), math.ceil(3 * baseline_s))
     return math.ceil(base * (1 + (shards - 1) / 2)) if shards > 1 else base
+
+
+_mutate = {}      # the names of the mutate beside this script, read once
+
+
+def from_mutate(name):
+    """mutate's own NAME, asked of the mutate beside this script, so a rule both tools follow is in one place (run_path, not an
+    import: no bytecode is left in bin/). Never the MUTATE_JOB_MUTATE stand-in: that one only has to run."""
+    if not _mutate:
+        _mutate.update(runpy.run_path(os.path.join(HERE, "mutate")))
+    return _mutate[name]
+
+
+def free_cores():
+    """The idle cores of this machine, as mutate reads them."""
+    return from_mutate("free_cores")()
+
+
+def shards_for(requested, entries, free):
+    """The workers a --shards REQUESTED run of ENTRIES entries has on FREE idle cores, at least 1: mutate's own rule
+    (effective_shards), so the number the timeout is sized from is the number mutate arrives at. FREE None is a machine whose
+    cores are not known here (the mutation box): no limit from them, so the answer is the most workers that run could have."""
+    if requested <= 1:
+        return 1
+    return max(1, from_mutate("effective_shards")(requested, entries, requested if free is None else free))
 
 
 _LOWERED = re.compile(r"^mutate: --shards (\d+) lowered to (\d+) \(free cores: \d+\)$", re.M)
@@ -888,13 +923,21 @@ def run_job_steps(job_dir):
     # (held until this process exits)
 
     # 2. a baseline per distinct command (two runs each), the slowest sizes the timeout
+    # The invariant: a run on k workers has the timeout (and so the default cap) of a request for k shards, never less.
+    # - A run here: the idle cores are read once (local_plan), the timeout is sized for the k workers they allow, and mutate is given
+    #   the same number (--cores) in place of its own reading, so it has exactly k whatever the load does in between.
+    # - A run on the mutation box: the box's worker lowers the shards to the box's idle cores, which are not known here, so the
+    #   timeout is sized for the most workers it could use (most_shards: the request, or the entries when there are fewer).
+    # A --timeout or --job-cap is the caller's and is left alone.
+    most_shards = shards_for(spec["shards"], len(spec["entries"]), None)
+    slowest = None      # the slowest baseline run, once one was timed here: what a sized timeout comes from
     timeout_s = spec["timeout"]
     if timeout_s is not None:
         timeout_s = math.ceil(timeout_s)      # whole seconds: the box's forced command takes an integer, and a fraction rounds up so the cap never shrinks
 
     def time_baselines():
         """Runs the baselines and sets timeout_s; a finished job's exit code when one stops the job, else None."""
-        nonlocal timeout_s
+        nonlocal timeout_s, slowest
         phase("baseline")
         places = {f: place(os.path.join(cwd, f)) for f in files}
         commands = []      # (its own text or "", argv) for each distinct command an entry uses: each gets its own baseline
@@ -945,7 +988,8 @@ def run_job_steps(job_dir):
                                       f"make it green first. {tail(base.stdout + base.stderr, 200)}", 600))
             times.append(time.monotonic() - t0)
         res["baselineS"] = round(max(times), 1)
-        timeout_s = timeout_for(max(times), spec["shards"])
+        slowest = max(times)
+        timeout_s = timeout_for(slowest, most_shards)      # for the most workers any run of this batch has; a run here is sized again for its own
         return None
 
     if timeout_s is None and held_route:
@@ -984,9 +1028,27 @@ def run_job_steps(job_dir):
     link_args = ["--link-env"] if spec.get("link_env") else []
     cache_env = {"MUTATE_VERDICT_CACHE": cache_dir_of(cwd)} if spec.get("cache") and cache_dir_of(cwd) else {}
 
-    def local_argv_for(t):
-        return [MUTATE] + ([] if plain else ["--isolate"] + link_args) + shard_args + ["--batch", run_batch, "--timeout", str(t)] + (["--"] + cmd if cmd else [])
-    local_argv = local_argv_for(timeout_s)
+    def local_plan():
+        """mutate's arguments for a run here, after sizing the timeout for the workers this machine's idle cores allow (read once,
+        and given to mutate as --cores so that the run has those workers and no more)."""
+        nonlocal timeout_s
+        cores_args = []
+        if spec["shards"] > 1:
+            free = free_cores()
+            res["shardsEffective"] = shards_for(spec["shards"], len(spec["entries"]), free)
+            cores_args = ["--cores", str(free)]
+        if slowest is not None:      # sized from a baseline here; a given --timeout, or the held route's box timeout, stays
+            timeout_s = res["timeoutS"] = timeout_for(slowest, res["shardsEffective"])
+        return ([MUTATE] + ([] if plain else ["--isolate"] + link_args) + shard_args + cores_args + ["--batch", run_batch, "--timeout", str(timeout_s)]
+                + (["--"] + cmd if cmd else []))
+
+    if not box_known:
+        boxed = use_box(cwd)
+        skipped = box_skip_note() if boxed else ""
+    if cancelled:      # during the check: ssh -G or the resolver can take a while, and no batch may start after it
+        return finish(130)
+    res["shardsEffective"] = most_shards      # until a run here, or mutate's own note, says fewer
+    local_argv = None if boxed and not skipped else local_plan()
     box_argv = [MUTBOX, "run"] + link_args + shard_args + ["--timeout", str(timeout_s), spec["batch"]] + (["--"] + cmd if cmd else [])
 
     # one deadline for the phase: a mutbox run that falls back to a local one shares it. With the lock held there is no baseline,
@@ -1006,11 +1068,6 @@ def run_job_steps(job_dir):
         return rc
 
     rc = None
-    if not box_known:
-        boxed = use_box(cwd)
-        skipped = box_skip_note() if boxed else ""
-    if cancelled:      # during the check: ssh -G or the resolver can take a while, and no batch may start after it
-        return finish(130)
     if skipped:
         res["boxNote"] = skipped
     elif boxed:
@@ -1038,8 +1095,11 @@ def run_job_steps(job_dir):
                 if code is not None:
                     return code
                 res["timeoutS"] = timeout_s
-                local_argv = local_argv_for(timeout_s)
-                # the cap now comes from a real timeout: the full cap for it, less what the box run used
+            sized_for_box = timeout_s
+            local_argv = local_plan()
+            if (held_route and spec["timeout"] is None) or timeout_s != sized_for_box:
+                # the cap now comes from the timeout of the run here (a real baseline's, or the one for this machine's workers):
+                # the full cap for it, less what the box run used
                 res["jobCapS"] = job_cap_of(spec, timeout_s)
                 mutate_end = time.monotonic() + max(0.0, res["jobCapS"] - box_used)
             else:
@@ -1052,6 +1112,8 @@ def run_job_steps(job_dir):
     lowered = _LOWERED.search(errtext)      # mutate lowered --shards to the cores the machine had idle
     if lowered:
         res["shardsEffective"], res["shardsNote"] = int(lowered.group(2)), lowered.group(0)[len("mutate: "):]
+    elif res["shardsEffective"] == most_shards < spec["shards"]:      # fewer entries than shards: mutate starts a worker an entry and says nothing
+        res["shardsNote"] = f"--shards {spec['shards']} lowered to {res['shardsEffective']} (entries: {len(spec['entries'])})"
     verdicts, summary = parse_verdicts(text), parse_summary(text)
     if spec.get("out"):
         os.makedirs(os.path.dirname(spec["out"]), exist_ok=True)

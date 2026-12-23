@@ -1,22 +1,33 @@
 #!/usr/bin/python3 -I
 """Forced command for a mutation box's worker key (authorized_keys: restrict,command="/opt/mutbox/mutbox-ssh" KEY).
 
-Runs `python3 -I mutbox worker [--shards N] [--timeout S]` from this script's own directory, and nothing else: SSH_ORIGINAL_COMMAND
-must be exactly that, in that order, N at most two digits and S a whole number of at most five. Anything else is
-exit 126 and runs nothing. Installed by mutbox/install-worker.sh."""
+Runs `python3 -I mutbox ...` from this script's own directory for three requests, and nothing else. SSH_ORIGINAL_COMMAND must be
+exactly one of:
+  worker [--shards N] [--timeout S]   in that order, N one or two of the digits 0-9 and S one to five of them
+  worker-health                       a read-only report of the box's disk and leftover processes, for `mutbox health`
+  worker-smoke                        `mutbox health`'s smoke job: a job that makes no room and removes its own folder
+The last two are whole words compared for equality: nothing may come before or after them, so no word of the caller's
+reaches either. Anything else is exit 126 and runs nothing. Installed by mutbox/install-worker.sh."""
 import os
 import re
 import sys
 
-m = re.fullmatch(r"worker(?: --shards (\d{1,2}))?(?: --timeout (\d{1,5}))?", os.environ.get("SSH_ORIGINAL_COMMAND", ""))
-if not m:
-    sys.stderr.write("mutbox-ssh: only `worker [--shards N] [--timeout S]` is allowed\n")
+FIXED = ("worker-health", "worker-smoke")      # whole requests: each is run as that one constant word
+original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+# [0-9], not \d: in a str pattern \d also takes the digits of other scripts, which are not numbers the worker should be handed
+m = re.fullmatch(r"worker(?: --shards ([0-9]{1,2}))?(?: --timeout ([0-9]{1,5}))?", original)
+if not m and original not in FIXED:
+    sys.stderr.write("mutbox-ssh: only `worker [--shards N] [--timeout S]`, `worker-health` or `worker-smoke` is allowed\n")
     sys.exit(126)
 # -I here and for mutbox: the worker user's home is the suites' to write, so its user site-packages (a .pth) and any
 # PYTHON* variable must not reach the box's own Python
-args = [sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutbox"), "worker"]
-if m.group(1):
-    args += ["--shards", m.group(1)]
-if m.group(2):
-    args += ["--timeout", m.group(2)]
+args = [sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutbox")]
+if not m:
+    args += [FIXED[FIXED.index(original)]]      # our own constant, not the caller's string
+else:
+    args += ["worker"]
+    if m.group(1):
+        args += ["--shards", m.group(1)]
+    if m.group(2):
+        args += ["--timeout", m.group(2)]
 os.execv(args[0], args)

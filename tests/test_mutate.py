@@ -1457,6 +1457,13 @@ class FreeCores(unittest.TestCase):
         for bad in ("x", "", "2.5"):
             self.assertEqual(self.free(8, 3.0, MUTATE_FREE_CORES=bad), 5, bad)
 
+    def test_the_effective_shards_are_the_least_of_the_request_the_entries_and_the_free_cores(self):
+        # the one rule mutate and mutate-job share: mutate-job sizes its timeout from this number
+        self.assertEqual(self.mod.effective_shards(4, 10, 1), 1)
+        self.assertEqual(self.mod.effective_shards(4, 10, 2), 2)
+        self.assertEqual(self.mod.effective_shards(4, 10, 8), 4)
+        self.assertEqual(self.mod.effective_shards(4, 3, 8), 3)
+
 
 class MutateShards(unittest.TestCase):
     """--shards N: the same batch, run by N isolated workers at once. The verdict lines, the
@@ -1620,6 +1627,34 @@ class MutateShards(unittest.TestCase):
         self.assertEqual(self.workers_seen("2"), ["0", "1"])
         self.assertEqual(self.workers_seen("1"), [])      # the serial run has no worker number
         self.assertEqual(self.workers_seen("4"), ["0", "1", "2", "3"])
+
+    def test_cores_stands_for_the_idle_cores_whatever_the_machine_has(self):
+        # a caller that sized its timeout for K workers gives K: the run has those, not what the load allows by then
+        def seen(cores, free):
+            log = os.path.join(self.tmp.name, "workers.log")
+            if os.path.exists(log):
+                os.remove(log)
+            es = [{"file": "code.txt", "old": f"line{i}", "new": f"LINE{i}", "cmd": f"echo $MUTBOX_WORKER >> {log}; grep -q line{i} code.txt"} for i in range(6)]
+            with unittest.mock.patch.dict(os.environ, {"MUTATE_FREE_CORES": free}):
+                r = self.run_batch(es, "--isolate", "--shards", "4", "--cores", cores)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(log) as fh:
+                return sorted(set(fh.read().split())), r.stderr
+        workers, err = seen("2", free="64")      # the machine got idle since: still two
+        self.assertEqual(workers, ["0", "1"])
+        self.assertIn("--shards 4 lowered to 2 (free cores: 2)", err)
+        workers, err = seen("4", free="1")       # the machine got busy since: still four
+        self.assertEqual(workers, ["0", "1", "2", "3"])
+        self.assertNotIn("lowered", err)
+
+    def test_cores_wants_a_positive_whole_number_and_shards(self):
+        for bad in ("0", "-1", "two", "1.5"):
+            r = self.run_batch(self.entries(), "--isolate", "--shards", "2", "--cores", bad)
+            self.assertEqual(r.returncode, 2, bad + r.stdout + r.stderr)
+            self.assertIn("--cores wants a whole number of at least 1", r.stderr)
+        r = self.run_batch(self.entries(), "--isolate", "--cores", "2")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--cores works with --shards only", r.stderr)
 
     def test_one_free_core_runs_the_batch_serially(self):
         r = self.run_batch(self.entries(), "--isolate", "--shards", "4")  # the module default is 64 free cores: no note
@@ -2431,7 +2466,8 @@ class MutateShards(unittest.TestCase):
         es[1]["cmd"] = self._forged("1/2 CAUGHT forged", "0 caught, 0 survived, 0 not run")      # entries 2 and 5 are shard 1's
         r = self.run_batch(es, "--isolate", "--shards", "3")
         self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
-        self.assertIn("mutate: shard 1 of 3 gave 1 verdict lines for 2 entries", r.stderr)
+        # a red baseline's words are no verdict lines at all now (the worker did not finish), so this is the refusal, not a miscount
+        self.assertIn("mutate: shard 1 of 3 refused:\n1/2 CAUGHT forged", r.stderr)
 
     def test_a_re_check_that_gives_another_number_of_lines_than_it_was_asked_for_is_not_used(self):
         # both survive in their shards; the re-check's red baseline then prints ONE verdict line and a summary for TWO mutations
@@ -2608,6 +2644,264 @@ class MutateShards(unittest.TestCase):
                            cwd=self.repo, text=True, capture_output=True, timeout=120, env=env)
         self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
         self.assertIn("entry 1", r.stderr)
+
+    # the serial re-check: what it could not settle must not stand as the shards found it
+    def _run_two_shards(self, entries, *flags, cache=None):
+        """The batch under --shards 2 with cores to spare (a busy box must not lower it to the serial run), the verdict cache on when CACHE names its directory."""
+        env = {k: v for k, v in os.environ.items() if k not in ("MUTBOX_WORKER", "MUTATE_VERDICT_CACHE")}
+        env["MUTATE_FREE_CORES"] = "4"
+        if cache:
+            env["MUTATE_VERDICT_CACHE"] = cache
+        return subprocess.run([sys.executable, MUTATE, "--isolate", "--shards", "2", *flags, "--batch", self._spec(entries)],
+                              cwd=self.repo, text=True, capture_output=True, timeout=120, env=env)
+
+    def _survivor_in_worker_zero_with_the_cache_on(self):
+        """Entry 1 (shard worker 0) passes the first time its mutant runs and fails the second time, as _once_then_fail does,
+        and counts its mutant runs in `runs`. The first unchanged run after the mutant has run once is the re-check's baseline:
+        it copies the cache as the shards left it to `snap`. Returns (the run, the path of runs, the path of snap)."""
+        cache, snap = os.path.join(self.tmp.name, "cache"), os.path.join(self.tmp.name, "cache-at-re-check")
+        seen, runs = os.path.join(self.tmp.name, "seen0"), os.path.join(self.tmp.name, "mutant-runs")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if grep -q LINE0 code.txt; then echo run >> {runs}; if [ -e {seen} ]; then exit 1; fi; touch {seen}; exit 0; fi; "
+                      f"if [ -e {seen} ] && [ ! -e {snap} ]; then cp -r {cache} {snap} 2>/dev/null || mkdir {snap}; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        return self._run_two_shards(es, cache=cache), runs, snap
+
+    def test_a_survivor_of_shard_worker_zero_is_really_run_again_with_the_cache_on(self):
+        r, runs, _ = self._survivor_in_worker_zero_with_the_cache_on()
+        self.assertEqual(r.stdout.splitlines(), [
+            "1/2 CAUGHT code.txt: 'line0' -> 'LINE0' (exit 1; serial re-check)",
+            "2/2 CAUGHT code.txt: 'line1' -> 'LINE1' (exit 1)",
+            "2 caught, 0 survived, 0 not run"], r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0)
+        with open(runs) as fh:
+            self.assertEqual(fh.read().split(), ["run", "run"])      # once in its shard, once alone: not read back from the cache
+
+    def test_no_shard_worker_stores_a_survivor_not_even_worker_zero(self):
+        r, _, snap = self._survivor_in_worker_zero_with_the_cache_on()
+        self.assertTrue(os.path.isdir(snap), r.stdout + r.stderr)   # the re-check's baseline ran and saw the cache
+        kinds = []
+        for name in sorted(os.listdir(snap)):
+            with open(os.path.join(snap, name)) as fh:
+                kinds.append(json.load(fh)["kind"])
+        self.assertEqual(kinds, ["CAUGHT"], "what the shards had stored when the re-check began")       # worker 1's catch, and nothing else
+
+    def test_a_catch_by_timeout_is_not_caught_when_the_re_check_cannot_run(self):
+        # entry 1 is killed at --timeout in its shard and entry 2 survives in its own; the re-check's baseline then finds the
+        # marker entry 1's shard left and goes red
+        seen, report = os.path.join(self.tmp.name, "mutated"), os.path.join(self.tmp.name, "r.sarif")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if [ -e {seen} ] && ! grep -q LINE0 code.txt; then exit 1; fi; "
+                      f"if grep -q LINE0 code.txt; then touch {seen}; sleep 60; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "true"},
+              {"file": "code.txt", "old": "line2", "new": "LINE2", "cmd": "grep -q line2 code.txt"}]
+        r = self._run_two_shards(es, "--timeout", "4", "--report", report)
+        self.assertEqual(r.stdout.splitlines(), [
+            "1/3 UNRESOLVED code.txt: 'line0' -> 'LINE0' (exit 124; the serial re-check could not run)",   # only the timeout killed it, under load
+            "2/3 SURVIVED code.txt: 'line1' -> 'LINE1'",                                                    # a survivor stays one
+            "3/3 CAUGHT code.txt: 'line2' -> 'LINE2' (exit 1)",                                             # an ordinary catch was never re-checked
+            "1 caught, 1 survived, 0 not run, 1 unresolved"], r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)      # a gate that could not say caught must not pass
+        self.assertTrue(r.stderr.startswith("mutate: the serial re-check of 2 mutations could not run; 1 caught only by the timeout is "
+                                            "shown UNRESOLVED, the rest as the shards found them:\n"), r.stderr)
+        with open(report) as fh:
+            run = json.load(fh)["runs"][0]
+        self.assertEqual(sorted(x["ruleId"] for x in run["results"]), ["bugbait/survived", "bugbait/unresolved"])
+        self.assertEqual(run["properties"], {"caught": 1, "survived": 1, "notRun": 0, "unresolved": 1})
+
+    def test_two_catches_by_timeout_the_re_check_could_not_run_are_said_in_the_plural(self):
+        seen = os.path.join(self.tmp.name, "mutated")
+        es = [{"file": "code.txt", "old": f"line{i}", "new": f"LINE{i}",
+               "cmd": f"if [ -e {seen}{i} ] && ! grep -q LINE code.txt; then exit 1; fi; "
+                      f"if grep -q LINE{i} code.txt; then touch {seen}{i}; sleep 60; fi; true"} for i in range(2)]
+        r = self._run_two_shards(es, "--timeout", "4")
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (2, "0 caught, 0 survived, 0 not run, 2 unresolved"), r.stdout + r.stderr)
+        self.assertIn("could not run; 2 caught only by the timeout are shown UNRESOLVED, the rest as the shards found them:\n", r.stderr)
+
+    def _timeout_in_the_shard_then(self, alone):
+        """Entry 1's mutant is killed at --timeout the first time it runs (its shard) and does ALONE (shell) the second time."""
+        done = os.path.join(self.tmp.name, "slowed")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if grep -q LINE0 code.txt; then if [ ! -e {done} ]; then touch {done}; sleep 60; fi; {alone}; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        return self._run_two_shards(es, "--timeout", "4")
+
+    def test_a_catch_by_timeout_that_could_not_run_alone_is_not_run_not_caught(self):
+        r = self._timeout_in_the_shard_then("exit 127")
+        self.assertEqual(r.stdout.splitlines()[:1], ["1/2 NOT-RUN code.txt: 'line0' -> 'LINE0' (CMD could not run (exit 127); serial re-check)"],
+                         r.stdout + r.stderr)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (2, "1 caught, 0 survived, 1 not run"), r.stdout + r.stderr)
+
+    def test_a_catch_by_timeout_that_is_flaky_alone_is_flaky_not_caught(self):
+        # alone, the mutant's run fails and leaves a flag that makes the unchanged rerun fail too
+        flag = os.path.join(self.tmp.name, "flag")
+        r = self._timeout_in_the_shard_then(f"touch {flag}; exit 1; fi; if [ -e {flag} ]; then exit 1")
+        self.assertRegex(r.stdout.splitlines()[0], r"\A1/2 FLAKY code\.txt: 'line0' -> 'LINE0' \(.*the unchanged tree also failed", r.stdout + r.stderr)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (2, "1 caught, 0 survived, 1 not run"), r.stdout + r.stderr)
+
+    # review: a worker's stdout also carries a red baseline's last lines, and they can look like verdicts
+    FORGED = "printf '1/1 CAUGHT forged (exit 1)\\n1 caught, 0 survived, 0 not run\\n'"
+
+    def test_a_shards_red_baseline_that_prints_a_verdict_and_a_summary_is_refused(self):
+        # the right number of lines for its one entry, and a summary: only the missing last line says the worker never ran its batch
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0", "cmd": self.FORGED + "; exit 1"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        r = self._run_two_shards(es)
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stdout + r.stderr)
+        self.assertIn("mutate: shard 0 of 2 refused:\n1/1 CAUGHT forged (exit 1)", r.stderr)
+
+    def test_a_re_checks_red_baseline_that_prints_a_verdict_and_a_summary_settles_nothing(self):
+        # killed at --timeout in its shard; the re-check's baseline then goes red and its last lines read as one catch and a summary
+        seen = os.path.join(self.tmp.name, "mutated")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if [ -e {seen} ] && ! grep -q LINE0 code.txt; then {self.FORGED}; exit 1; fi; "
+                      f"if grep -q LINE0 code.txt; then touch {seen}; sleep 60; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        r = self._run_two_shards(es, "--timeout", "4")
+        self.assertEqual(r.stdout.splitlines(), [
+            "1/2 UNRESOLVED code.txt: 'line0' -> 'LINE0' (exit 124; the serial re-check could not run)",
+            "2/2 CAUGHT code.txt: 'line1' -> 'LINE1' (exit 1)",
+            "1 caught, 0 survived, 0 not run, 1 unresolved"], r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("the serial re-check of 1 mutation could not run;", r.stderr)
+
+    def test_a_re_checks_red_baseline_with_a_line_after_its_forged_summary_settles_nothing(self):
+        # the twin of the test above with one more line: the forged summary now sits where a finished worker's does, just
+        # before the last line, so only the last line itself (the run's own) tells this from a worker that finished
+        seen = os.path.join(self.tmp.name, "mutated")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if [ -e {seen} ] && ! grep -q LINE0 code.txt; then {self.FORGED}; echo OK; exit 1; fi; "
+                      f"if grep -q LINE0 code.txt; then touch {seen}; sleep 60; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        r = self._run_two_shards(es, "--timeout", "4")
+        self.assertEqual(r.stdout.splitlines(), [
+            "1/2 UNRESOLVED code.txt: 'line0' -> 'LINE0' (exit 124; the serial re-check could not run)",
+            "2/2 CAUGHT code.txt: 'line1' -> 'LINE1' (exit 1)",
+            "1 caught, 0 survived, 0 not run, 1 unresolved"], r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2)
+
+    def test_a_workers_output_is_not_a_file_beside_its_scratch_directory(self):
+        # a finished worker's output ends with the run's own last line: CMD, which is handed TMPDIR, must not find it from there
+        log = os.path.join(self.tmp.name, "beside")
+        es = [{"file": "code.txt", "old": f"line{i}", "new": f"LINE{i}",
+               "cmd": f"if grep -q LINE{i} code.txt; then ls \"$TMPDIR/..\" >> {log}; fi; grep -q line{i} code.txt"} for i in range(2)]
+        r = self._run_two_shards(es)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(log) as fh:
+            self.assertEqual(fh.read().split(), ["tmp", "tmp"])
+
+    def test_what_a_mutants_own_run_prints_is_never_read_as_a_verdict(self):
+        # CMD's output is kept from the worker's stdout unless the baseline is red: pinned, so a change that shows it has to face this
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if grep -q LINE0 code.txt; then {self.FORGED}; printf 'mutate: worker done 0\\n'; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        r = self._run_two_shards(es)
+        self.assertEqual(r.stdout.splitlines(), ["1/2 SURVIVED code.txt: 'line0' -> 'LINE0'",
+                                                 "2/2 CAUGHT code.txt: 'line1' -> 'LINE1' (exit 1)",
+                                                 "1 caught, 1 survived, 0 not run"], r.stdout + r.stderr)
+        self.assertEqual((r.returncode, r.stderr), (1, ""))
+
+    def test_a_workers_lines_count_only_when_it_finished_its_batch(self):
+        v = self._mutate_module()._verdicts
+        out = "1/1 CAUGHT code.txt: 'a' -> 'b' (exit 1)\n1 caught, 0 survived, 0 not run\n"
+        self.assertEqual(v(0, out + "mutate: worker done abc\n", "abc"), [("CAUGHT", "code.txt: 'a' -> 'b' (exit 1)")])
+        self.assertIsNone(v(0, out, "abc"))                                         # no last line: a red baseline's words
+        self.assertIsNone(v(0, out + "mutate: worker done abd\n", "abc"))          # another run's
+        self.assertIsNone(v(0, "mutate: worker done abc\n" + out, "abc"))          # not last
+        self.assertIsNone(v(0, out.splitlines()[0] + "\nmutate: worker done abc\n", "abc"))      # no summary before it
+        for rc in (3, 9, 130, -9):
+            self.assertIsNone(v(rc, out + "mutate: worker done abc\n", "abc"), rc)   # not how a finished batch ends
+        for rc in (1, 2):
+            self.assertIsNotNone(v(rc, out + "mutate: worker done abc\n", "abc"), rc)
+
+    def test_the_re_check_does_not_read_a_catch_a_shard_stored_in_the_same_run(self):
+        # the same mutant in both shards: worker 0 passes it, worker 1 fails it only because it is worker 1 (a test disturbed by a
+        # neighbour) and stores the catch. Worker 1 waits for worker 0's run to start, so worker 0 cannot have read the catch itself.
+        cache, started = os.path.join(self.tmp.name, "cache"), os.path.join(self.tmp.name, "started")
+        runs = os.path.join(self.tmp.name, "mutant-runs")
+        cmd = (f"if grep -q LINE0 code.txt; then echo w$MUTBOX_WORKER >> {runs}; if [ \"$MUTBOX_WORKER\" = 1 ]; then "
+               f"while [ ! -e {started} ]; do sleep 0.1; done; exit 1; fi; touch {started}; fi; true")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0", "cmd": cmd}] * 2
+        r = self._run_two_shards(es, cache=cache)
+        self.assertEqual(r.stdout.splitlines(), ["1/2 SURVIVED code.txt: 'line0' -> 'LINE0'",
+                                                 "2/2 CAUGHT code.txt: 'line0' -> 'LINE0' (exit 1)",
+                                                 "1 caught, 1 survived, 0 not run"], r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1)
+        with open(runs) as fh:
+            self.assertEqual(sorted(fh.read().split()), ["w0", "w0", "w1"])      # each shard once, and the re-check alone
+
+    def test_a_catch_by_timeout_that_no_test_covers_alone_is_no_coverage_not_caught(self):
+        # test_g reaches h() only as worker 1, so entry 2 hangs in its shard and has no test on its line in the re-check (worker 0)
+        self.write("price.py", "def f(x):\n    return x + 1\ndef h(x):\n    return x + 7\n")
+        os.makedirs(os.path.join(self.repo, "tests"))
+        self.write("tests/__init__.py", "")
+        self.write("tests/test_p.py", "import os, unittest, price\n"
+                   "class T(unittest.TestCase):\n"
+                   "    def test_f(self):\n        self.assertEqual(price.f(1), 2)\n"
+                   "    def test_g(self):\n        if os.environ.get('MUTBOX_WORKER') == '1':\n            price.h(1)\n")
+        self.git("add", "price.py", "tests")
+        self.git("commit", "-q", "-m", "py")
+        es = [{"file": "price.py", "old": "x + 1", "new": "x + 2"},
+              {"file": "price.py", "old": "x + 7", "new": "x + __import__('time').sleep(60)"}]
+        env = {k: v for k, v in os.environ.items() if k not in ("MUTBOX_WORKER", "MUTATE_VERDICT_CACHE")}
+        env["MUTATE_FREE_CORES"] = "4"
+        r = subprocess.run([sys.executable, MUTATE, "--isolate", "--shards", "2", "--timeout", "8", "--batch", self._spec(es), "--",
+                            sys.executable, "-m", "unittest", "tests.test_p"], cwd=self.repo, text=True, capture_output=True, timeout=120, env=env)
+        lines = r.stdout.splitlines()
+        self.assertRegex(lines[1], r"\A2/2 NO-COVERAGE price\.py.* \(no test module executed line 4; not run; serial re-check\)\Z", r.stdout + r.stderr)
+        self.assertEqual((r.returncode, lines[-1]), (1, "1 caught, 1 survived, 0 not run"), r.stdout + r.stderr)
+
+    def _survivor_in_the_shard_then(self, alone):
+        """Entry 1's mutant passes the first time it runs (its shard) and does ALONE (shell) the second time."""
+        seen = os.path.join(self.tmp.name, "seen")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if grep -q LINE0 code.txt; then if [ ! -e {seen} ]; then touch {seen}; exit 0; fi; {alone}; fi; true"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        return self._run_two_shards(es)
+
+    def test_a_survivor_that_could_not_run_alone_is_not_run_not_survived(self):
+        # the pass was under load, which is what the re-check distrusts, and the run alone judged nothing: say that, not SURVIVED
+        r = self._survivor_in_the_shard_then("exit 127")
+        self.assertEqual(r.stdout.splitlines()[:1], ["1/2 NOT-RUN code.txt: 'line0' -> 'LINE0' (CMD could not run (exit 127); serial re-check)"],
+                         r.stdout + r.stderr)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (2, "1 caught, 0 survived, 1 not run"), r.stdout + r.stderr)
+
+    def test_a_survivor_that_is_flaky_alone_is_flaky_not_survived(self):
+        flag = os.path.join(self.tmp.name, "flag")
+        r = self._survivor_in_the_shard_then(f"touch {flag}; exit 1; fi; if [ -e {flag} ]; then exit 1")
+        self.assertRegex(r.stdout.splitlines()[0], r"\A1/2 FLAKY code\.txt: 'line0' -> 'LINE0' \(.*the unchanged tree also failed.*; serial re-check\)\Z",
+                         r.stdout + r.stderr)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (2, "1 caught, 0 survived, 1 not run"), r.stdout + r.stderr)
+
+    def test_the_re_check_runs_a_survivor_the_cache_already_held(self):
+        # a plain run stores the SURVIVED; the shards then read it back, and the re-check must run it, not read it a second time
+        cache, runs = os.path.join(self.tmp.name, "cache"), os.path.join(self.tmp.name, "mutant-runs")
+        es = [{"file": "code.txt", "old": "line0", "new": "LINE0",
+               "cmd": f"if grep -q LINE0 code.txt; then echo run >> {runs}; test $(wc -l < {runs}) -lt 2; fi"},
+              {"file": "code.txt", "old": "line1", "new": "LINE1", "cmd": "grep -q line1 code.txt"}]
+        env = {**{k: v for k, v in os.environ.items() if k != "MUTBOX_WORKER"}, "MUTATE_VERDICT_CACHE": cache}
+        plain = subprocess.run([sys.executable, MUTATE, "--isolate", "--batch", self._spec(es)], cwd=self.repo, text=True,
+                               capture_output=True, timeout=120, env=env)
+        self.assertEqual(plain.stdout.splitlines()[0], "1/2 SURVIVED code.txt: 'line0' -> 'LINE0'", plain.stdout + plain.stderr)
+        r = self._run_two_shards(es, cache=cache)
+        self.assertEqual(r.stdout.splitlines(), [
+            "1/2 CAUGHT code.txt: 'line0' -> 'LINE0' (exit 1; serial re-check)",
+            "2/2 CAUGHT code.txt: 'line1' -> 'LINE1' (exit 1; cached)",
+            "2 caught, 0 survived, 0 not run"], r.stdout + r.stderr)
+        with open(runs) as fh:
+            self.assertEqual(fh.read().split(), ["run", "run"])      # the plain run and the re-check; the shard read the cache
+
+    def test_the_mark_that_tells_a_shard_from_the_re_check_never_reaches_cmd(self):
+        # CMD sees MUTBOX_WORKER (it is for CMD) and nothing of the mark: a mutate that CMD starts is a plain run again
+        log = os.path.join(self.tmp.name, "seen-by-cmd")
+        es = [{"file": "code.txt", "old": f"line{i}", "new": f"LINE{i}",
+               "cmd": f"echo w$MUTBOX_WORKER:${{MUTATE_SHARD_ROLE-unset}} >> {log}; true"} for i in range(2)]
+        r = self._run_two_shards(es)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (1, "0 caught, 2 survived, 0 not run"), r.stdout + r.stderr)
+        with open(log) as fh:
+            seen = fh.read().split()
+        # two shards (a baseline and a mutant each), then the re-check as worker 0 (one baseline of the one command, two mutants)
+        self.assertEqual(sorted(seen), ["w0:unset"] * 5 + ["w1:unset"] * 2, seen)
 
     def _spec(self, entries):
         spec = os.path.join(self.tmp.name, "c.json")

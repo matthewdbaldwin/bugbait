@@ -101,6 +101,26 @@ class Gate(unit.Gate):
 
 
 @own_tests_only
+class TimeoutFromEffectiveShards(unit.TimeoutFromEffectiveShards):
+    def test_a_held_lock_fallback_with_shards_is_sized_for_the_cores_here(self):
+        """The lock was held, so the batch went to the box with no baseline here; the box did not take it, the baseline is timed
+        here once the lock is free, and its timeout and cap are for the one worker this machine has idle, not the four asked for."""
+        unit.HeldLockGoesToTheBox.hold(self, 1)
+        j, _ = self.box('echo "mutbox: could not reach a free box" >&2\nexit 2\n', 1, "--max-wait", "40")
+        self.assertEqual((j["ranOn"], j["shardsEffective"], j["timeoutS"], j["jobCapS"]), ("local", 1, 60, self.cap(4, 60)), j)
+        self.assertIn("queuedS", j)      # it did wait for the held lock: this was the held route
+
+    def test_a_box_run_that_outlasted_the_smaller_cap_of_the_run_here_leaves_it_no_time(self):
+        """The cap of the run here is the one for its own, smaller timeout, less what the box run used: a box run longer than
+        that leaves nothing, and the job ends as any capped one (infra, nothing tested), not with a second full cap."""
+        res, _, _ = self.in_process([1], mutbox='sleep 1\necho "mutbox: could not reach the box" >&2\nexit 2\n', mutate_then="exec sleep 300\n",
+                                    default_cap=lambda n, timeout_s: timeout_s / 100)      # 1.5 s for the box's 150 s timeout, 0.6 s for the 60 s here
+        self.assertEqual((res["ranOn"], res["timeoutS"], res["jobCapS"], res["fallbackCapS"], res["exit"]), ("local", 60, 0.6, 0.0, 2), res)
+        self.assertIn("job timed out (infra, nothing tested): the local mutate run was still going after 0.6 s", res["problem"])
+        self.assertEqual((res["total"], res["caught"]), (0, 0))
+
+
+@own_tests_only
 class Waiting(unit.Waiting):
     def test_wait_picks_the_job_up_and_returns_the_final_result(self):
         b = self.batch([self.mut("m1", "alpha", "ALPHA"), self.mut("m2", "alpha", "Alpha")])

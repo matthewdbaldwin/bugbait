@@ -614,6 +614,24 @@ class FakeMutate(Base):
         self.assertEqual(len(j["unresolvedLines"]), 1)
         self.assertIn("UNRESOLVED [m1 a]", j["unresolvedLines"][0])
 
+    def test_a_timeout_catch_the_re_check_could_not_run_is_unresolved_never_caught(self):
+        r = self.run_fake("1/2 UNRESOLVED [m1 a] code.txt: 'x' -> 'y' (exit 124; the serial re-check could not run)\n"
+                          "2/2 CAUGHT [m2 b] code.txt: 'x' -> 'z' (exit 1)\n1 caught, 0 survived, 0 not run, 1 unresolved", 2)
+        j = self.last_json(r)
+        self.assertEqual((r.returncode, j["total"], j["caught"], j["survived"], j["notRun"], j["unresolved"], j["problem"]),
+                         (2, 2, 1, 0, 0, 1, ""))
+        self.assertEqual((j["survivors"], j["notRunLines"]), ([], []))
+        self.assertEqual(j["unresolvedLines"], ["1/2 UNRESOLVED [m1 a] code.txt: 'x' -> 'y' (exit 124; the serial re-check could not run)"])
+
+    def test_a_not_run_and_a_flaky_from_the_re_check_are_not_run_never_caught(self):
+        not_run = "1/3 NOT-RUN [m1 a] code.txt: 'x' -> 'y' (CMD could not run (exit 127); serial re-check)"
+        flaky = "2/3 FLAKY [m2 b] code.txt: 'x' -> 'z' (exit 1; the unchanged tree also failed on a rerun (exit 1): a flaky test or an environment problem, not a catch; serial re-check)"
+        r = self.run_fake(not_run + "\n" + flaky + "\n3/3 CAUGHT [m3 c] code.txt: 'x' -> 'w' (exit 1)\n1 caught, 0 survived, 2 not run", 2)
+        j = self.last_json(r)
+        self.assertEqual((r.returncode, j["total"], j["caught"], j["survived"], j["notRun"], j["unresolved"], j["problem"]),
+                         (2, 3, 1, 0, 2, 0, ""))
+        self.assertEqual((j["notRunLines"], j["survivors"], j["unresolvedLines"]), ([not_run, flaky], [], []))
+
     def test_a_summary_without_unresolved_reports_zero(self):
         j = self.last_json(self.run_fake("1/1 CAUGHT [m1 a] code.txt: 'x' -> 'y' (exit 1)\n1 caught, 0 survived, 0 not run", 0))
         self.assertEqual((j["unresolved"], j["unresolvedLines"], j["total"]), (0, [], 1))
@@ -1770,6 +1788,150 @@ class HeldLockGoesToTheBox(Base):
         OnTheMutationBox.fake_mutbox(self, self.CAUGHT)
         j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
         self.assertEqual((j["timeoutS"], j["jobCapS"]), (60, math.ceil(1.5 * 60) + 300))
+
+
+class TimeoutFromEffectiveShards(Base):
+    """The per-mutation timeout and the job cap are sized for the workers the run has, not for the --shards asked for: a run on
+    k workers has the timeout and the cap of `--shards k`, never less. A run here reads the idle cores once and hands mutate
+    that number (--cores), so the run cannot have more workers than the timeout was sized for."""
+
+    FLOOR = 60      # timeout_for(a fast baseline, k) is 60 x (1 + (k - 1) / 2): 60, 90, 120, 150 for 1..4
+
+    def entries(self, n=4):
+        return [self.mut(f"m{i}", "alpha", "ALPHA" + "x" * i) for i in range(1, n + 1)]
+
+    def cap(self, n, timeout_s):
+        return math.ceil(1.5 * n * timeout_s) + 300
+
+    def gate(self, free, *args, n=4):
+        self.env["MUTATE_FREE_CORES"] = str(free)
+        r = self.job("gate", self.batch(self.entries(n)), *args, *GREP_ALPHA)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.last_json(r)
+
+    def test_four_shards_asked_for_get_the_timeout_and_cap_of_the_shards_the_idle_cores_allow(self):
+        for free, k, timeout_s in ((1, 1, 60), (2, 2, 90), (4, 4, 150), (64, 4, 150)):
+            with self.subTest(free=free):
+                j = self.gate(free, "--shards", "4")
+                self.assertEqual((j["shards"], j["shardsEffective"], j["timeoutS"], j["jobCapS"]), (4, k, timeout_s, self.cap(4, timeout_s)), j)
+                same = self.gate(64, *(["--shards", str(k)] if k > 1 else []))      # what asking for k shards gives
+                self.assertEqual((j["timeoutS"], j["jobCapS"]), (same["timeoutS"], same["jobCapS"]))
+                self.assertEqual(j["shardsNote"], f"--shards 4 lowered to {k} (free cores: {k})" if k < 4 else "")
+
+    def test_a_batch_with_fewer_entries_than_shards_is_sized_for_its_entries(self):
+        j = self.gate(64, "--shards", "4", n=2)
+        self.assertEqual((j["shards"], j["shardsEffective"], j["timeoutS"], j["jobCapS"]), (4, 2, 90, self.cap(2, 90)), j)
+        self.assertEqual(j["shardsNote"], "--shards 4 lowered to 2 (entries: 2)")
+
+    def test_a_given_timeout_or_job_cap_is_the_callers_whatever_the_shards(self):
+        j = self.gate(1, "--shards", "4", "--timeout", "77")
+        self.assertEqual((j["timeoutS"], j["jobCapS"], j["shardsEffective"]), (77, self.cap(4, 77), 1), j)
+        j = self.gate(1, "--shards", "4", "--job-cap", "500")
+        self.assertEqual((j["timeoutS"], j["jobCapS"]), (60, 500), j)
+        j = self.gate(4, "--shards", "4", "--timeout", "77", "--job-cap", "500")
+        self.assertEqual((j["timeoutS"], j["jobCapS"], j["shardsEffective"]), (77, 500, 4), j)
+
+    def in_process(self, free, shards=4, n=4, mutbox=None, mutate_then=None, default_cap=None):
+        """run_job in this process with a mutate that records its arguments; (result, mutate's argv, the free_cores mock).
+        MUTBOX is the body of a mutation box that is tried first, MUTATE_THEN what the mutate does after recording its
+        arguments (default: all caught), DEFAULT_CAP a stand-in for default_job_cap."""
+        argv_log = os.path.join(self.tmp.name, "mutate-argv.txt")
+        JobCap.fake_mutate(self, f'echo "$@" > {argv_log}\n' + (mutate_then or f'echo "{n} caught, 0 survived, 0 not run"\nexit 0\n'))
+        mod = load_module()
+        mod.MUTATE, mod.MUTBOX = self.env["MUTATE_JOB_MUTATE"], "off"
+        box_env = {}
+        if mutbox is not None:
+            mod.MUTBOX = OnTheMutationBox.fake_mutbox(self, mutbox)
+            box_env = {"MUTBOX_TRANSPORT": self.env["MUTBOX_TRANSPORT"], "MUTATE_JOB_KILL_GRACE": "0.3"}
+        if default_cap is not None:
+            mod.default_job_cap = default_cap
+        job_dir = os.path.join(self.jobs, "j-shards")
+        os.makedirs(job_dir)
+        with open(os.path.join(job_dir, "job.json"), "w") as fh:
+            json.dump({"id": "j-shards", "batch": self.batch(self.entries(n)), "dir": self.repo, "cmd": ["true"], "shards": shards, "timeout": None,
+                       "job_cap": None, "out": None, "entries": self.entries(n), "started": time.time()}, fh)
+        old = signal.getsignal(signal.SIGTERM)
+        try:
+            with unittest.mock.patch.dict(os.environ, {"HEAVY_LOCK": self.env["HEAVY_LOCK"], "MUTATE_JOB_WATCH": "1000", "MUTATE_JOB_LIGHT_LANE": "off", **box_env}), \
+                    unittest.mock.patch.object(mod, "free_cores", side_effect=free) as cores:
+                mod.run_job(job_dir)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+        return json.loads(read_file(os.path.join(job_dir, "result.json"))), (read_file(argv_log).split() if os.path.exists(argv_log) else []), cores      # a mutate stopped at once may not have got to write it
+
+    def test_the_idle_cores_are_read_once_and_mutate_is_given_that_number(self):
+        """The cores can change between the sizing and the run: more idle ones by then must not give the run more workers than
+        its timeout was sized for, so mutate is told the number the timeout came from."""
+        for later in (64, 1):      # the machine got idle, or busy, after the sizing
+            with self.subTest(later=later):
+                shutil.rmtree(self.jobs, ignore_errors=True)
+                res, argv, cores = self.in_process([2, later, later, later])
+                self.assertEqual(cores.call_count, 1)
+                self.assertEqual((argv[argv.index("--shards") + 1], argv[argv.index("--cores") + 1]), ("4", "2"), argv)
+                self.assertEqual((res["timeoutS"], res["jobCapS"], res["shardsEffective"]), (90, self.cap(4, 90), 2), res)
+                self.assertEqual(argv[argv.index("--timeout") + 1], "90")
+
+    def test_one_shard_reads_no_cores_and_gives_mutate_none(self):
+        res, argv, cores = self.in_process([1], shards=1)
+        self.assertEqual(cores.call_count, 0)
+        self.assertNotIn("--cores", argv)
+        self.assertNotIn("--shards", argv)
+        self.assertEqual((res["timeoutS"], res["shardsEffective"]), (60, 1))
+
+    def test_shards_for_takes_the_rule_from_mutate_and_is_at_least_one(self):
+        mod = load_module()
+        self.assertEqual([mod.shards_for(4, 10, free) for free in (1, 2, 4, 9)], [1, 2, 4, 4])
+        self.assertEqual(mod.shards_for(4, 3, 9), 3)
+        self.assertEqual(mod.shards_for(4, 10, None), 4)      # another machine's cores are not known here: no limit from them
+        self.assertEqual(mod.shards_for(4, 3, None), 3)
+        self.assertEqual(mod.shards_for(4, 0, 9), 1)
+        mod = load_module()      # a fresh one: it reads mutate once
+        with unittest.mock.patch.object(mod.runpy, "run_path", return_value={"effective_shards": lambda requested, entries, free: 7}) as run:
+            self.assertEqual(mod.shards_for(4, 10, 2), 7)      # mutate's own function, not a copy of it
+        self.assertEqual(run.call_args[0][0], os.path.join(os.path.dirname(JOB), "mutate"))
+
+    def test_the_timeout_never_shrinks_as_the_shards_grow(self):
+        """What makes "sized for at least the workers that run" enough: more workers never need a shorter timeout."""
+        mod = load_module()
+        for base in (0.1, 20.1, 100, 333.3):
+            sizes = [mod.timeout_for(base, k) for k in range(1, 9)]
+            self.assertEqual(sizes, sorted(sizes), base)
+
+    # the mutation box: its worker lowers the shards to the box's own idle cores, which are not known here
+
+    def box(self, body, free, *args, n=4):
+        OnTheMutationBox.fake_mutbox(self, f'echo "$@" > {os.path.join(self.tmp.name, "mutbox-argv.txt")}\n' + body)
+        self.env["MUTATE_FREE_CORES"] = str(free)
+        r = self.job("gate", self.batch(self.entries(n)), "--shards", "4", *args, *GREP_ALPHA)
+        with open(self.argv_log) as fh:
+            return self.last_json(r), fh.read().split()
+
+    def test_a_box_run_is_sized_for_the_most_workers_the_box_could_use_not_for_the_cores_here(self):
+        for n, timeout_s in ((4, 150), (2, 90)):
+            with self.subTest(n=n):
+                j, argv = self.box(f'echo "{n} caught, 0 survived, 0 not run"\n', 1, n=n)
+                self.assertEqual((j["ranOn"], j["timeoutS"], j["jobCapS"]), ("mutbox", timeout_s, self.cap(n, timeout_s)), j)
+                self.assertEqual(argv[argv.index("--shards") + 1], "4")      # the box's worker lowers them itself
+                self.assertNotIn("--cores", argv)
+                self.assertEqual(argv[argv.index("--timeout") + 1], str(timeout_s))
+
+    def test_a_box_run_that_falls_back_here_is_sized_again_for_the_cores_here(self):
+        j, _ = self.box('echo "mutbox: could not reach the box" >&2\nexit 2\n', 1)
+        self.assertEqual((j["ranOn"], j["shardsEffective"], j["timeoutS"], j["jobCapS"]), ("local", 1, 60, self.cap(4, 60)), j)
+        self.assertLessEqual(j["fallbackCapS"], j["jobCapS"])
+        self.assertGreater(j["fallbackCapS"], j["jobCapS"] - 30)
+
+    def test_the_fallback_run_gives_mutate_the_cores_its_timeout_was_sized_from(self):
+        """The run here after a box that did not take the batch is the one whose workers this machine's cores decide: it too
+        must tell mutate the reading its timeout came from, or more idle cores by then give it more workers than that."""
+        res, argv, cores = self.in_process([2, 64, 64], mutbox='echo "mutbox: could not reach the box" >&2\nexit 2\n')
+        self.assertEqual(cores.call_count, 1)
+        self.assertEqual((res["ranOn"], res["timeoutS"], res["jobCapS"], res["shardsEffective"]), ("local", 90, self.cap(4, 90), 2), res)
+        self.assertEqual((argv[argv.index("--shards") + 1], argv[argv.index("--cores") + 1], argv[argv.index("--timeout") + 1]), ("4", "2", "90"), argv)
+
+    def test_a_fallback_keeps_a_given_timeout_and_cap(self):
+        j, _ = self.box('echo "mutbox: could not reach the box" >&2\nexit 2\n', 1, "--timeout", "77", "--job-cap", "500")
+        self.assertEqual((j["ranOn"], j["timeoutS"], j["jobCapS"]), ("local", 77, 500), j)
 
 
 class Where(Base):

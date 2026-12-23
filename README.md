@@ -46,7 +46,7 @@ changed. We read these in December 2026, not exhaustively, and they change, so c
 | 📡 `mutbox` | Ships your working tree and batch to another machine and brings the verdicts home. |
 | ✍️ `mutation-propose` | Asks a model (any OpenAI-style server, or any command) to draft the batch for a diff, and keeps only the entries `mutate --check` accepts. Optionally logs counts of how each proposer's mutants fared and feeds the worst classes back into its prompt. [Setup and troubleshooting](docs/drafting-mutants.md). |
 | 🪝 `bugbait-stop-hook` | An opt-in Claude Code Stop hook: mutation-tests the changed lines of the Python files the agent edited (generated mutants, no model needed) and hands survivors back before the turn ends. [Setup and design](docs/claude-code-hook.md). |
-| 🔐 `mutbox-ssh` | The SSH forced command on a worker: it starts `mutbox worker` and nothing else. |
+| 🔐 `mutbox-ssh` | The SSH forced command on a worker: it starts `mutbox worker`, or for `mutbox health` the fixed `worker-health` and `worker-smoke`, and nothing else. |
 | 🏗️ `mutbox/install-worker.sh` | Sets up a worker box. |
 
 ## 📋 Requirements
@@ -304,6 +304,10 @@ folders until the folders plus an estimate for the new job fit `MUTBOX_JOBS_MAX_
 refuses the job, so `mutate-job` runs it locally, when less than `MUTBOX_MIN_FREE_GB` would stay free. The unpacked tree is
 deleted when the job ends. A worker installed before this needs `mutbox/install-worker.sh` run again to get it.
 
+`mutbox health` checks every worker and exits non-zero when one is not fit to take a job: too little free disk or job
+folders over their cap, processes left behind by jobs that have ended, or a smoke mutant that does not come back `CAUGHT`.
+Add `--json` for one line of facts; it suits a cron job ([details](docs/remote-workers.md#checking-a-workers-health)).
+
 ⚠️ A worker runs the code you send it, with no sandbox. Read [docs/remote-workers.md](docs/remote-workers.md) first.
 
 ## 🚧 Limits
@@ -336,12 +340,15 @@ deleted when the job ends. A worker installed before this needs `mutbox/install-
   pytest `--noconftest` and `--doctest-modules` without losing the map; such commands used to run whole, so their verdicts can differ from before. A `--cov-fail-under` set in a pytest ini file is not seen: pass `--no-coverage-map` there.
 - The same selection works for TypeScript and JavaScript sources run by `jest` or `vitest` (optionally behind `npx`, `[run]` for vitest):
   `jest [FLAG...] FILE...`, with flags only from `--runInBand -i --ci --silent --no-cache --forceExit --verbose --run --passWithNoTests`.
+  (jest has no `--run`; vitest has only `--silent --no-cache --run --passWithNoTests`, and in the runs `mutate` builds they follow the test
+  files, because vitest's `--silent` takes a value and refuses a test file as one).
   One coverage run per test file (jest's own coverage, vitest's v8 provider, both as `coverage-final.json`) gives each statement line the
   test files that ran it; a mutation then runs only those files, and a line none ran is NO-COVERAGE. Any other flag (`-t`,
   `--testPathPattern`, `--config`, `--shard`), a command with shell syntax, a failed coverage run, or a file the coverage never reported runs
   the whole command. Coverage needs the runner's coverage package (`@vitest/coverage-v8` for vitest). A line a test runs only through a
   config-level setup file counts for that test file's run. A line only a child process runs (a test that spawns `node cli.js`), or one
-  whose transform has no source map, reads NO-COVERAGE: pass `--no-coverage-map` for such a suite. A `coverageThreshold` in the runner's
+  whose transform has no source map, reads NO-COVERAGE. When one test file runs the line itself without checking it and another would catch
+  the mutation only through a child process, only the first file runs and the mutation reads SURVIVED. Pass `--no-coverage-map` for such a suite. A `coverageThreshold` in the runner's
   config fails each per-file coverage run, so the batch falls back to the whole command (stderr says so). Each test file's run gets four times
   `--timeout`, one after another. The map is rebuilt on every batch.
 - `mutate-job`'s "light lane" reads test timings that your own test runner would record with
@@ -362,14 +369,16 @@ Standard library only, about 1,600 tests. One file, for example the scan tests:
     cd tests && python3 -B -m unittest -q test_scan
 
 Files named `test_*_integration.py` start real processes and sleep, queue or kill them, so they take longer. A few tests
-use `pytest` when it is installed and skip otherwise; `REQUIRE_PYTEST=1` turns that skip into a failure. What each file
-covers:
+use `pytest` when it is installed and skip otherwise; `REQUIRE_PYTEST=1` turns that skip into a failure. In
+`test_mutate_js_coverage` two tests run a real `jest` and two a real `vitest` (with `@vitest/coverage-v8`), found on `PATH` or in the
+`node_modules` directory `MUTATE_TEST_NODE_MODULES` names; they skip otherwise, and `REQUIRE_JEST=1` and `REQUIRE_VITEST=1` turn that
+skip into a failure. CI installs neither. What each file covers:
 
 | Area | Test files |
 |---|---|
 | `mutate` and its checks, limits, report, cache | `test_mutate`, `test_mutate_check_js`, `test_mutate_js_coverage`, `test_mutate_verdict_cache`, `test_limits`, `test_report`, `test_module_timings`, `test_cli_safety` |
 | `mutation-generate`, `mutation-propose`, `judge-score` | `test_mutation_generate`, `test_mutation_propose`, `test_judge`, `test_judge_seed` |
-| `mutate-job`, `mutbox`, worker install | `test_mutate_job`, `test_mutate_job_integration`, `test_mutbox`, `test_mutbox_worker_install` |
+| `mutate-job`, `mutbox`, worker install | `test_mutate_job`, `test_mutate_job_integration`, `test_mutbox`, `test_mutbox_health`, `test_mutbox_health_integration`, `test_mutbox_worker_install` |
 | `bugbait scan`, `revert`, `prove` | `test_scan`, `test_revert`, `test_prove`, `test_prove_integration` |
 | the stop hook | `test_stop_hook`, `test_stop_hook_integration` |
 | the benchmarks (QuixBugs, real bugs) | `test_benchmark`, `test_quixbugs`, `test_quixbugs_integration`, `test_realbugs` |
