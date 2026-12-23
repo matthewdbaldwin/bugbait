@@ -185,6 +185,36 @@ class Installer(unittest.TestCase):
             self.assertIn("key already there", r.stdout)
             self.assertNotIn("+ append", r.stdout)
 
+    def sshd_check(self, sshd_output_line):
+        """Run the installer's own `sshd -T` check, lifted from the script, against a stub sshd that prints
+        sshd_output_line and then more than a pipe holds (#51: under pipefail, `grep -q` made that exit 141)."""
+        with open(INSTALL) as fh:
+            lines = fh.read().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.lstrip().startswith("sshd -T -C"))
+        check = "\n".join(lines[start:start + 2])
+        with tempfile.TemporaryDirectory() as d:
+            stub = os.path.join(d, "sshd")
+            with open(stub, "w") as fh:
+                fh.write(f"#!/bin/sh\necho '{sshd_output_line}'\nexec seq 1 100000\n")
+            os.chmod(stub, 0o755)
+            script = ('set -euo pipefail\ndie() { echo "$*" >&2; exit 2; }\n'
+                      'A=mutbox AK=/etc/ssh/keys DROPIN_SSHD=x\n' + check)
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                                  env={**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]})
+
+    def test_the_sshd_check_passes_when_the_match_is_followed_by_more_output(self):
+        r = self.sshd_check("authorizedkeysfile /etc/ssh/keys")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_sshd_check_still_dies_when_sshd_reads_another_file(self):
+        r = self.sshd_check("authorizedkeysfile .ssh/authorized_keys")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("sshd does not read /etc/ssh/keys for mutbox", r.stderr)
+
+    def test_the_sshd_check_dies_when_sshd_also_reads_the_workers_own_key_file(self):
+        r = self.sshd_check("authorizedkeysfile /etc/ssh/keys .ssh/authorized_keys")
+        self.assertEqual(r.returncode, 2, r.stderr)
+
     def test_with_no_key_it_says_none_was_added(self):
         out = self.run_install().stdout
         self.assertIn("no PUBKEY: no key added", out)

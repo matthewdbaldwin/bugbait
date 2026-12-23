@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mutbox run [--shards N] [--timeout SECS] [--no-node-modules] [--link-env] BATCH.json [-- CMD...]
+"""mutbox run [--shards N] [--timeout SECS] [--no-node-modules] [--link-env] [--node-modules DIR] BATCH.json [-- CMD...]
 mutbox health [--json] [--min-free-gb N] [--timeout SECS]   is every box fit to take a job? (below)
 mutbox worker [--shards N] [--timeout SECS]          (the box's side; not for people)
 mutbox worker-health | worker-smoke                  (the box's side of `health`; they take no argument)
@@ -51,6 +51,11 @@ MUTBOX_BASELINE_MAX, default 3600 s), and reruns the batch once with --timeout m
 entry's "timeout" in the job's batch.json is raised to that (a larger one of its own is kept), so the file records the
 limit each entry ran under. stderr says "mutbox: the baseline took B s on this box, over ...; rerunning with --timeout N".
 A baseline that is red, cannot start or passes the cap when timed, or that fits the limit after all, is not rerun: exit 9.
+
+With MUTBOX_JOB_TOKEN (32 hex digits; `mutate` sets it for a remote slot of its serial re-check) `run` sends it with the batch,
+and the worker's mutate ends its output with that value once it has finished the batch. Such a job's baseline is not rerun with a
+longer limit, and its MUTBOX_WORKER is 0. `run --node-modules DIR` sends DIR as node_modules
+in place of the tree's own; DIR must be a directory of that name and not a link.
 
 `health` checks every box that `run` could use (MUTBOX_TRANSPORT alone when set, else each of MUTBOX_HOSTS, else the
 default), all of them, and reports three checks for each. It kills nothing and removes no folder but its own smoke job's.
@@ -115,6 +120,7 @@ BUSY = 75      # the worker's answer when a job is already running (EX_TEMPFAIL)
 BASELINE_TIMEOUT = 9      # mutate's exit when --timeout killed the unchanged baseline: on the box, its speed
 BOX_FACTOR = 2.5          # a rerun's limit: this many times the box's own baseline
 BASELINE_MAX_S = 3600     # MUTBOX_BASELINE_MAX: the longest the box times one baseline command before giving up
+TOKEN = re.compile(r"[0-9a-f]{32}")      # MUTBOX_JOB_TOKEN, a `mutate --shards` run's mark for one re-check slot
 USAGE = (__doc__ or "").split("\n\n")[0]
 HEALTH = "worker-health"      # the word the box's forced command takes for the report; nothing follows it
 SMOKE_WORD = "worker-smoke"   # and the one for the smoke job; nothing follows it either
@@ -173,7 +179,7 @@ def split_flags(argv):
         if a == "--":
             cmd = argv[i + 1:]
             break
-        if a in ("--shards", "--timeout"):
+        if a in ("--shards", "--timeout", "--node-modules"):
             if i + 1 >= len(argv):
                 raise ValueError(f"{a} wants a value")
             flags[a], i = argv[i + 1], i + 1
@@ -215,6 +221,9 @@ def close_quietly(pipe):
 
 
 def run(argv):
+    token = os.environ.pop("MUTBOX_JOB_TOKEN", "")      # popped: the transport has it from the stream, not its environment
+    if token and not TOKEN.fullmatch(token):
+        return die("MUTBOX_JOB_TOKEN wants 32 hex digits; nothing was sent")
     try:
         flags, pos, cmd = split_flags(argv)
     except ValueError as e:
@@ -226,6 +235,10 @@ def run(argv):
     if top.returncode:
         return die("run needs a git working tree here (it ships it); nothing was sent")
     top = top.stdout.strip()
+    modules = flags.get("--node-modules")
+    if modules is not None and not (os.path.basename(os.path.abspath(modules)) == "node_modules" and os.path.isdir(modules)
+                                    and not os.path.islink(os.path.abspath(modules))):
+        return die(f"--node-modules wants a directory named node_modules, not a link to one, got {modules!r}; nothing was sent")
     try:
         with open(pos[0]) as fh:
             batch = json.load(fh)
@@ -235,6 +248,8 @@ def run(argv):
         files = tree_files(top, "--link-env" in flags)
     except RuntimeError as e:
         return die(str(e))
+    if token:
+        flags["token"] = token
     failed = []
     try:
         boxes = transports()
@@ -303,7 +318,7 @@ def send(transport, top, files, batch, cmd, flags):
 
     pump = threading.Thread(target=relay, daemon=True)
     pump.start()
-    request = json.dumps({"batch": batch, "cmd": cmd}).encode()
+    request = json.dumps({"batch": batch, "cmd": cmd, **({"token": flags["token"]} if "token" in flags else {})}).encode()
     try:
         with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
             info = tarfile.TarInfo(REQUEST)
@@ -314,7 +329,8 @@ def send(transport, top, files, batch, cmd, flags):
                     continue      # the whole directory goes below, unless --no-node-modules
                 if os.path.lexists(os.path.join(top, rel)):
                     tar.add(os.path.join(top, rel), arcname=rel, recursive=False)
-            nm = os.path.join(top, "node_modules")
+            # --node-modules DIR: for a caller whose tree is a copy without one
+            nm = flags["--node-modules"] if "--node-modules" in flags else os.path.join(top, "node_modules")
             if "--no-node-modules" not in flags and os.path.isdir(nm):
                 tar.add(nm, arcname="node_modules")
         proc.stdin.close()
@@ -532,6 +548,9 @@ def serve(job, flags, limit, lock, smoke=False):
             return die(f"the tree did not arrive whole: {e}")
         if request is None:
             return die("no request in the stream")
+    token = request.get("token")
+    if token is not None and not (isinstance(token, str) and TOKEN.fullmatch(token)):
+        return die("the request's token is not 32 hex digits")
     spec = os.path.join(job, "batch.json")
     with open(spec, "w") as fh:
         json.dump(request["batch"], fh)
@@ -556,6 +575,12 @@ def serve(job, flags, limit, lock, smoke=False):
     os.set_inheritable(lock, True)
     sys.stdout.buffer.write(STARTED)
     sys.stdout.buffer.flush()
+    if token:
+        # A re-check slot: mutate ends its output with the token, as a --shards worker does (the suite never sees it: mutate
+        # takes it out of its environment first, and it is in no file here). The limit is the caller's, so a baseline
+        # over it is not rerun with a longer one: the caller runs the slice itself.
+        env = {**env, "MUTATE_SHARD_ROLE": "recheck:" + token, "MUTBOX_WORKER": "0"}
+        return run_mutate(tree, env, spec, flags, limit, request.get("cmd"), lock)
     rc = run_mutate(tree, env, spec, flags, limit, request.get("cmd"), lock)
     if rc != BASELINE_TIMEOUT or smoke:      # a smoke job too slow for the box's own limit is an answer, not a reason for a longer one
         return rc

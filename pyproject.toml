@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bugbait"
-version = "0.1.2"
+version = "0.1.3"
 description = "Mutation testing with mutants you name or generate: does a test notice this change?"
 readme = "README.md"
 license = "MIT"

@@ -93,7 +93,7 @@ else
   printf 'Match User %s\n    AuthorizedKeysFile %s\nMatch all\n' "$A" "$AK" > "$DROPIN_SSHD"
   sshd -t || { rm -f "$DROPIN_SSHD"; die "sshd -t refused the config with $DROPIN_SSHD: removed it, nothing reloaded"; }
   systemctl reload ssh
-  sshd -T -C "user=$A,host=localhost,addr=127.0.0.1" | grep -qix "authorizedkeysfile $AK" \
+  sshd -T -C "user=$A,host=localhost,addr=127.0.0.1" | grep -ix "authorizedkeysfile $AK" >/dev/null \
     || die "sshd does not read $AK for $A: check $DROPIN_SSHD"
 fi
 if [ -z "$KEYLINE" ]; then

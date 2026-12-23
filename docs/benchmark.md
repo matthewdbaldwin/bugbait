@@ -76,7 +76,7 @@ the original).
 |---|---|---|---|---|
 | caught | killed, caught by type check | Killed | CAUGHT | the suite exited non-zero |
 | survived | survived, no tests | Survived, NoCoverage | SURVIVED, NO-COVERAGE | the suite exited 0 |
-| timeout | timeout | Timeout | CAUGHT with exit 124, UNRESOLVED | the run hit the time limit |
+| timeout | timeout | Timeout | CAUGHT with exit 124, UNRESOLVED (also a shard survivor killed by the limit alone, and a timeout remembered in the verdict cache) | the run hit the time limit |
 | no verdict | suspicious, skipped, segfault, not checked | CompileError, RuntimeError, Ignored | FLAKY, NOT-RUN | the edit did not apply, or the suite could not start |
 
 "No tests" and NoCoverage count as survived: the tool is saying no test reaches the code, which is a mutant nothing

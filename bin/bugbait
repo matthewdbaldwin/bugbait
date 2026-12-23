@@ -446,7 +446,7 @@ def scan_main(argv):
     m = _load_mutate()
     tree = m._test_tree_digest()
     if not tree:
-        raise Stop("not inside a git working tree: nothing to say which files changed")
+        raise Stop("not inside a git working tree (or GIT_DIR / GIT_WORK_TREE name another top): nothing to say which files changed")
     top, tests = tree
     here = os.path.dirname(os.path.realpath(__file__))
     common = os.fsdecode(m._git(["rev-parse", "--git-common-dir"], cwd=top).stdout.strip())

@@ -25,6 +25,7 @@ os.environ["MUTBOX_ALLOW_OTHER_HOME"] = "1"      # inside a mutbox job (or any t
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # git_scrub, beside this file
 import git_scrub  # noqa: E402
 git_scrub.scrub()  # an inherited GIT_DIR would send this module's git into that repo
+os.environ.pop("MUTATE_RECHECK_HOSTS", None)      # a --shards run here must not send a test tree to the caller's boxes
 import unittest.mock
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -723,6 +724,79 @@ class FakeMutate(Base):
     def test_the_summary_line_is_the_one_mutate_prints_last_and_only(self):
         j = self.last_json(self.run_fake("1/1 SURVIVED [m1 a] code.txt: 'x' -> 'y'\n0 caught, 1 survived, 0 not run", 1))
         self.assertEqual((j["total"], j["survived"], [s["id"] for s in j["survivors"]]), (1, 1, ["m1"]))
+
+
+class RecheckLimit(Base):
+    """mutate-job gives mutate the un-widened limit for the serial re-check, and its serial baselines with the verdict cache."""
+
+    def recorder(self, out="1/1 CAUGHT [m1 a] code.txt: 'x' -> 'y' (exit 1)\n1 caught, 0 survived, 0 not run", rc=0):
+        """A fake mutate that writes its arguments and MUTATE_BASELINES, then prints OUT."""
+        path = os.path.join(self.tmp.name, "fake-mutate")
+        self.seen = os.path.join(self.tmp.name, "seen")
+        with open(path, "w") as fh:
+            fh.write('#!/bin/sh\n[ "$1" = "--check" ] && exit 0\n'
+                     f'echo "$@" > {self.seen}\necho "${{MUTATE_BASELINES-unset}}" >> {self.seen}\n'
+                     "cat <<'EOF'\n" + out + f"\nEOF\nexit {rc}\n")
+        os.chmod(path, 0o755)
+        self.env.update({"MUTATE_JOB_MUTATE": path, "MUTATE_FREE_CORES": "4", "MUTATE_BASELINES": "stale"})   # 999: a caller's stale value
+
+    def gate(self, *flags, own=None):
+        second = self.mut("m2", "beta", "BETA")
+        if own:
+            second["cmd"] = own
+        b = self.batch([self.mut("m1", "alpha", "ALPHA"), second])
+        r = self.job("gate", b, *flags, *GREP_ALPHA)
+        with open(self.seen) as fh:
+            argv, baseline = fh.read().splitlines()
+        return argv.split(), baseline, self.last_json(r), r
+
+    def value(self, argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    def test_a_sharded_run_gets_the_unwidened_limit_for_the_recheck_and_the_serial_baseline(self):
+        self.recorder()
+        argv, baseline, j, _ = self.gate("--shards", "2", "--cache")
+        self.assertEqual((self.value(argv, "--timeout"), self.value(argv, "--recheck-timeout")), ("90", "60"))
+        [[command, seconds]] = json.loads(baseline)
+        self.assertEqual(command, ["sh", "-c", "grep -q alpha code.txt"])
+        self.assertTrue(0 < seconds < 5, baseline)
+
+    def test_each_command_of_the_batch_gets_its_own_baseline(self):
+        self.recorder()
+        _, baseline, _, _ = self.gate("--shards", "2", "--cache", own="sleep 1; grep -q beta code.txt")
+        got = {command[2]: seconds for command, seconds in json.loads(baseline)}
+        self.assertEqual(sorted(got), ["grep -q alpha code.txt", "sleep 1; grep -q beta code.txt"])
+        self.assertLess(got["grep -q alpha code.txt"], 1, got)
+        self.assertGreaterEqual(got["sleep 1; grep -q beta code.txt"], 1, got)
+
+    def test_a_given_timeout_means_no_baseline_and_no_recheck_limit(self):
+        self.recorder()
+        argv, baseline, _, _ = self.gate("--shards", "2", "--cache", "--timeout", "20")
+        self.assertNotIn("--recheck-timeout", argv)
+        self.assertEqual(baseline, "unset")
+
+    def test_a_run_without_shards_gets_no_recheck_limit_and_without_the_cache_no_baseline(self):
+        self.recorder()
+        argv, baseline, _, _ = self.gate()
+        self.assertNotIn("--recheck-timeout", argv)
+        self.assertEqual(baseline, "unset")
+
+    def test_the_mutation_box_is_given_no_recheck_limit(self):
+        log = os.path.join(self.tmp.name, "mutbox-argv.txt")
+        OnTheMutationBox.fake_mutbox(self, f'echo "$@ ${{MUTATE_BASELINES-unset}}" > {log}\n'
+                                           'echo "1/1 CAUGHT [m1 m1] code.txt: x (exit 1)"\necho "1 caught, 0 survived, 0 not run"\n')
+        self.env["MUTATE_BASELINES"] = "stale"
+        self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), "--shards", "2", "--cache", *GREP_ALPHA)
+        with open(log) as fh:
+            argv = fh.read().split()
+        self.assertNotIn("--recheck-timeout", argv)
+        self.assertEqual(argv[-1], "unset")
+
+    def test_a_cached_timeout_is_counted_unresolved_and_reused_never_caught(self):
+        self.recorder("1/1 UNRESOLVED [m1 a] code.txt: 'x' -> 'y' (exit 124; the timeout repeated alone; cached)\n"
+                      "0 caught, 0 survived, 0 not run, 1 unresolved", 2)
+        _, _, j, r = self.gate("--shards", "2", "--cache")
+        self.assertEqual((r.returncode, j["caught"], j["survived"], j["unresolved"], j["total"], j["reused"]), (2, 0, 0, 1, 1, 1), j)
 
 
 class Limits(Base):

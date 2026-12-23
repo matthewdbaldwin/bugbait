@@ -57,6 +57,49 @@ locally. Set `MUTBOX_ALLOW_OTHER_HOME=1` if that different home is intended (som
 
 `mutate-job` also uses the box by default: if `ssh mutbox-worker` resolves on your machine, `gate` sends the batch there.
 
+A run on a box keeps no verdict cache and gets no `--recheck-timeout`: its serial re-check has the same limit as its
+shards, and timeouts are neither remembered nor read.
+
+## Splitting the serial re-check over boxes
+
+`mutate --isolate --shards N` runs each survivor and each timeout catch again, one at a time. List boxes in
+`MUTATE_RECHECK_HOSTS` and that re-check is split between this machine and them:
+
+    MUTATE_RECHECK_HOSTS=box-a,box-b mutate-job gate mutants.json --shards 4 -- CMD
+
+It is off until you set it; `MUTBOX_HOSTS` does not turn it on. Entries are written as in `MUTBOX_HOSTS` (an ssh alias, or a
+whole command), and a repeated one counts once. The mutations are dealt in turn over one slot here and one per host. Each
+remote slot is one `mutbox run` on that host, without `--shards`, so one mutation at a time there, with the re-check's limit
+rounded up to a whole second. What it sends is the commit the run snapshotted (your tracked files as they were when it began),
+the untracked files git does not ignore and the root `node_modules`: not your tree as it is by then, and no other ignored file.
+
+**A box can only confirm SURVIVED.** A mutation it calls CAUGHT, by the timeout too, is run again here, one at a time, after
+the slots finish: a test that fails on a box for want of something this machine has (an ignored file, a tool's version,
+memory) proves nothing. So the time saved is on survivors only; each catch a box finds costs its run there and another
+here. A box's SURVIVED is taken as it stands, so a wrong one is at worst a false alarm, never a pass. A box is still sent
+your code, so list only boxes you would give it to. A host listed here must be another machine: one that is this machine under
+another name runs the two slots at once.
+
+A slot's answer is used only when all of it holds, else its mutations are run here afterwards, one at a time, and stderr says
+which host and why:
+
+- its last line carries a value made for that slot (as a `--shards` worker's does), and the summary and exit code agree with its lines
+- one line for each mutation sent, under the id it was sent with and naming the same file, old and new text
+- every line is CAUGHT or SURVIVED
+
+So a box that is unreachable, busy, refused (a red baseline, no room on disk), slower than the limit (a slot's baseline is not
+rerun with a longer one) or that gives an incomplete answer costs time and changes no verdict. A slot that has not answered in
+time is stopped: by default 600 s plus twice the longest limit for each of its mutations and commands, and with no limit,
+600 s plus three times what the re-check here took, counted from when it ended; `MUTATE_RECHECK_SLOT_WAIT` sets the seconds
+from the slot's start instead. Nothing a box says goes into the verdict cache.
+The value shows the answer is that slot's finished run and not text a test printed.
+
+No slot is used when the batch is run from a subdirectory of the tree, when `node_modules` is a symbolic link, with
+`--no-coverage-map` or `--per-test`, or with a limit over 99999 s; an entry with an absolute path is judged here. A batch already running on a box never splits further, and
+`MUTATE_JOB_MUTBOX=off` keeps `mutate-job` on this machine, slots included.
+
+A worker installed before this answers without the value, so its slice is run here: run `mutbox/install-worker.sh` on it again.
+
 ## Try it without a second machine
 
     MUTBOX_TRANSPORT="env MUTBOX_STATE=/tmp/mutbox-try mutbox worker" mutbox run mutants.json -- python3 -m unittest -q test_price

@@ -17,6 +17,7 @@ os.environ.setdefault("MUTATE_FREE_CORES", "64")      # shard counts in these te
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # git_scrub, beside this file
 import git_scrub  # noqa: E402
 git_scrub.scrub()  # an inherited GIT_DIR would send this module's git into that repo
+os.environ.pop("MUTATE_RECHECK_HOSTS", None)      # a --shards run here must not send a test tree to the caller's boxes
 
 NOT_ROOT = unittest.skipIf(os.geteuid() == 0, "root ignores chmod, so the write cannot be refused")
 MUTATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "mutate")

@@ -5,7 +5,7 @@ then puts the file back byte for byte, whatever happens (exit, Ctrl-C, a crash i
   CAUGHT    CMD failed with the change in: the tests see this behaviour. Exit 0.
   SURVIVED  CMD passed with the change in: nothing checks it. Exit 1.
   FLAKY (--batch only) CMD failed with the change in and failed again on an unchanged rerun (a flaky test, a rerun killed by --timeout or one that could not start): the failure is not a catch. Counted as not run, exit 2.
-  UNRESOLVED (--shards only) a catch by --timeout that was killed by it again when run alone, or whose serial re-check did not happen (its baseline was red, it crashed): the suite never said the change was noticed. Exit 2.
+  UNRESOLVED (--shards only) a catch by --timeout that was killed by it again when run alone (also when that was remembered in the verdict cache), or whose serial re-check did not happen (its baseline was red, it crashed), or a survivor in its shard that the timeout killed alone: the suite never said the change was noticed. Exit 2.
   NO-COVERAGE (--batch only) no test ran the changed line, so nothing was run: counted as survived. Exit 1.
   Exit 2 is a usage problem (FILE unreadable or not writable, OLD empty, OLD or NEW not encodable as UTF-8, OLD
   missing, or present more than once without --all; nothing is run),
@@ -29,7 +29,8 @@ then puts the file back byte for byte, whatever happens (exit, Ctrl-C, a crash i
   mutate --isolate --shards N --batch FILE.json [-- CMD...]   the same, N mutations at a time
   mutate --batch FILE.json --report OUT.sarif [-- CMD...]   also write the mutants nothing caught as a SARIF 2.1.0 file
   mutate --assertion-only FILE OLD NEW -- CMD...   CAUGHT only if the test failed on an assertion
-  (--timeout, --batch, --report, --isolate, --shards, --cores, --allow-conflicts, --link-env, --limits, --no-coverage-map, --per-test, --assertion-only and -a may come in any order before the `--`)
+  mutate --isolate --shards N --timeout W --recheck-timeout S --batch FILE.json   the serial re-check's limit is S, not W
+  (--timeout, --recheck-timeout, --batch, --report, --isolate, --shards, --cores, --allow-conflicts, --link-env, --limits, --no-coverage-map, --per-test, --assertion-only and -a may come in any order before the `--`)
 
 --batch takes a JSON list of {"file", "old", "new", "line"?, "all"?, "id"?, "label"?, "cmd"?}. It runs each
 distinct CMD once unchanged (a red or unrunnable one refuses the whole batch), then once per mutation,
@@ -115,7 +116,19 @@ coverage run, and the batch then runs whole.
 Flake guard (--batch): each CAUGHT (not a --timeout kill) is followed by one run of CMD on the unchanged file; if that fails too the mutation is printed
 FLAKY, counted in "not run", reported like NOT-RUN and never stored in the verdict cache. A survivor or a cached verdict costs no extra run: a suite pays one extra run per fresh catch. Single mode already
 runs the baseline after a failure, so a failure it repeats exits 2 as "baseline red".
-MUTATE_VERDICT_CACHE=DIR (--batch): CAUGHT and SURVIVED verdicts are stored in DIR and reused, printed with "cached" at the end of the line, when the mutated file's bytes, the change (old, new, line), the command and every test file in the git tree (under test/tests/__tests__/spec, or named test_*, *_test.*, *.test.*, *.spec.*) are the same; a catch by --timeout is never stored. Outside a git tree it does nothing. A source file other than the mutated one is not in the key.
+MUTATE_VERDICT_CACHE=DIR (--batch): CAUGHT and SURVIVED verdicts are stored in DIR and reused, printed with "cached" at the end of the line, when the mutated file's bytes, the change (old, new, line), the command, the directory it runs from (relative to the top of the tree, so worktrees of one clone share) and every test file in the git tree (under test/tests/__tests__/spec, or named test_*, *_test.*, *.test.*, *.spec.*) are the same; a catch by --timeout is never stored as CAUGHT. Outside a git tree it does nothing. Nor does it, reading and storing nothing, when GIT_DIR or GIT_WORK_TREE make git name another top than it finds without them (GIT_DIR alone, away from the top of its tree; a work tree inside another repository). A source file other than the mutated one is not in the key. Nor is the tree's own location: a CMD that names one worktree by absolute path, run from another, tests the first one's files and can get the other's verdict, so use relative paths. Repositories that share one DIR can share verdicts when everything in the key is equal: give each its own.
+TIMEOUT records (--shards with MUTATE_VERDICT_CACHE and MUTATE_BASELINES='[[["sh", "-c", "CMD"], B], ...]', the seconds each test
+command takes unchanged, run alone, listed by its argv; mutate-job sets it): when a mutant is killed at the limit in its shard and killed again in the serial re-check, under that
+re-check's limit L, the cache stores L, the B of that mutant's own command, that command as given (before the coverage map narrows
+it). Only the serial re-check writes such a record. A later --shards run prints the mutant
+  1/2 UNRESOLVED FILE: 'old' -> 'new' (exit 124; the timeout repeated alone; cached)
+without running it, and exits 2: it is never CAUGHT. The record is read by the shard workers only, never by the serial re-check or a
+plain --batch (also not a --shards run lowered to one worker), and only for the same command as given, run from the same directory (part of every record's name),
+when this run's alone limit is at most 10% above the stored one, both as it is (L_now <= 1.1 x L) and over the baseline of the mutant's
+command (L_now/B_now <= 1.1 x L/B: an identical rerun times its baseline a little differently; the slack can only leave a mutant
+UNRESOLVED); with no baseline for that command it is not read. Environment variables and source files other than the mutated one are
+not compared: a change there that makes the mutant finish, and does not raise the limit, is not seen. A run on a mutation box gets neither cache nor baseline. To try a
+remembered timeout again, change a test file or delete the cache directory.
 A mutation that cannot be applied (FILE unreadable or not writable, OLD empty, missing or ambiguous,
 OLD or NEW not encodable as UTF-8) prints NOT-RUN and the rest still run. Exit 3 if any
 file could not be restored (the batch stops there), else 2 if anything was not run or UNRESOLVED (the summary then ends ", N unresolved"), else 1 if any
@@ -162,14 +175,21 @@ before its first mutation, all at the same time: a red baseline in any worker re
 run again, alone and in turn, before it is reported, and so is one CAUGHT only by --timeout (a CMD at the limit
 when N run at once may pass alone). A survivor that the serial re-run catches is printed CAUGHT with "serial re-check"
 in its brackets; a timeout catch that passes alone is printed SURVIVED with "serial re-check" and says the timeout
-did not repeat; a timeout catch that repeats alone is printed UNRESOLVED (\"the timeout repeated alone\"), counted apart (\", N unresolved\" ends the summary only when N > 0), and makes the run exit 2: the suite never said the change was noticed. A timeout catch, or a survivor, that reads NOT-RUN or FLAKY alone is printed as that, with "serial re-check": the run alone did not judge it.
+did not repeat; a timeout catch that repeats alone is printed UNRESOLVED (\"the timeout repeated alone\"), counted apart (\", N unresolved\" ends the summary only when N > 0), and makes the run exit 2: the suite never said the change was noticed. So is a survivor that the timeout kills alone ("passed in its shard, killed by the timeout alone"): no test failed, so it is not a catch. --recheck-timeout S gives the serial re-run its own limit, in place of --timeout (an entry's own "timeout" still wins); it never applies to a shard worker or to a run without the re-check (--shards lowered to one worker). At most 99999. Without it the re-run has --timeout. mutate-job passes max(60, 3 x the slowest baseline), not widened for the shards. A timeout catch, or a survivor, that reads NOT-RUN or FLAKY alone is printed as that, with "serial re-check": the run alone did not judge it.
 The re-run has MUTBOX_WORKER=0, and when it cannot run (red
 baseline, a crash) stderr says so, the survivors stay as the shards found them and every timeout catch is printed UNRESOLVED
 ("the serial re-check could not run"): the run exits 2, never 0 on a catch that only the timeout made. With a verdict cache
 (MUTATE_VERDICT_CACHE) no shard worker stores a SURVIVED, and the re-run reads nothing from the cache: it runs, and stores what it finds.
+A shard worker that reads a TIMEOUT record (above) prints it UNRESOLVED, and that line is not re-run.
 The parent takes verdict lines only from a worker that finished its batch: a worker ends its output with a line carrying a
 value made for this run, so lines a test command printed (a red baseline shows CMD's last lines) are never read as verdicts.
-MUTATE_SHARD_ROLE is internal: mutate sets it for its workers and removes it before any CMD runs; do not set it. Any other CAUGHT is not re-run: a
+MUTATE_RECHECK_HOSTS=HOST,... (entries as in mutbox's MUTBOX_HOSTS; off when unset) splits that re-run between this machine
+and those boxes, each box one `mutbox run` without --shards on the snapshotted commit. Only a box's SURVIVED is taken: a mutation
+it calls CAUGHT is run again here afterwards, so a box saves time on survivors only. Its lines are used only when they are a
+finished run of its slot, one CAUGHT or SURVIVED for each mutation sent; otherwise its slice is run here, and stderr says so.
+Nothing a box says is cached. MUTATE_RECHECK_SLOT_WAIT=S: stop a box that has not answered after S seconds. The rest is in
+docs/remote-workers.md.
+MUTATE_SHARD_ROLE and MUTATE_SHARD_TIMEOUTS are internal: mutate sets them for its workers and removes them before any CMD runs; do not set them. Any other CAUGHT is not re-run: a
 worker that failed only because another worker disturbed it would read as caught, so give a suite that uses a
 fixed port or database its worker number. Workers share the ignored directories (dist/, coverage/, caches) that
 --isolate links, so a suite that writes there can disturb another worker, and its baseline need not show it. A
@@ -201,7 +221,7 @@ suite CMD runs counts as CAUGHT, even one from a file other than the one under g
 The other exit codes are as before: SURVIVED is 1, a usage error or red baseline is 2, and a file
 that could not be restored is 3. A baseline killed by --timeout is 9 (single, --batch, and --shards when every refusing worker was killed). Without the option every non-zero CMD is CAUGHT, as before.
 """
-import ast, atexit, contextlib, fcntl, hashlib, importlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile
+import ast, atexit, contextlib, fcntl, hashlib, importlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 TIMED_OUT = 124           # timeout(1)'s own answer for a command it had to kill
 BASELINE_TIMEOUT = 9      # exit: the unchanged baseline was killed by --timeout (infra: nothing was tested), not red
@@ -212,6 +232,14 @@ _timeout = [None]         # seconds CMD may run (--timeout); None = no limit
 _allow_conflicts = [False]   # --allow-conflicts: snapshot a tree with unmerged paths anyway (--isolate)
 # "shard" or "recheck" in a --shards worker, then ":" and this run's token (see _worker); popped: CMD never sees either
 _shard_role = os.environ.pop("MUTATE_SHARD_ROLE", "").partition(":")[::2]
+# internal, set by a --shards run for its workers: the alone re-check's limit, the serial baselines and (for the re-check) which of
+# its entries timed out in their shard, as JSON. MUTATE_BASELINES is the caller's serial baselines (mutate-job sets it). Both popped.
+_shard_timeouts = os.environ.pop("MUTATE_SHARD_TIMEOUTS", "")
+_baselines = os.environ.pop("MUTATE_BASELINES", "")
+# the boxes a --shards run's serial re-check is split over (MUTATE_RECHECK_HOSTS): main() takes it out of the environment, so a
+# CMD that runs mutate itself never fans out. Not popped on import: mutate-job imports this file and hands its own on to mutate.
+_recheck_hosts = [""]
+_SLOT_MARGIN_S = 600       # what a remote re-check slot gets on top of its runs: the upload, the box's copy
 _link_env = [False]          # --link-env: put env files into the --isolate copy (left out otherwise)
 
 # --assertion-only: verdict -> exit code (CAUGHT and SURVIVED keep their usual 0 and 1)
@@ -1117,7 +1145,7 @@ def _js_select(m, data, shape, cov):
 
 # ── verdict cache (MUTATE_VERDICT_CACHE=DIR) ─────────────────
 
-_CACHE_VERSION = "1"       # bump when what a stored verdict means changes
+_CACHE_VERSION = "3"       # bump when what a stored verdict means changes
 _TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
 _TEST_NAME = re.compile(r"\Atest_|_test\.|\.test\.|\.spec\.")
 _TEST_CONFIG = re.compile(r"\A(?:conftest\.py|pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml|package\.json|(?:jest|vitest|vite)\.config\.\w+)\Z")
@@ -1130,12 +1158,16 @@ def _is_test_path(rel):
 
 def _test_tree_digest():
     """(the tree's top, one hash of every test file in this git working tree: tracked, or untracked and not ignored, path and content).
-    None outside a git tree or when git fails, which turns the cache off: without the tree there is nothing to say a test changed."""
-    top = _git(["rev-parse", "--show-toplevel"])
-    if top.returncode:
+    None outside a git tree or when git fails, which turns the cache off: without the tree there is nothing to say a test changed.
+    The tree is looked up without git's repository variables, so GIT_DIR cannot make it read another repository's index and
+    ignore rules. None too when git, with them, names another top: the tree found may not list the tests that run."""
+    local = set(os.fsdecode(_git(["rev-parse", "--local-env-vars"]).stdout).split())
+    env = {k: v for k, v in os.environ.items() if k not in local}
+    top = _git(["rev-parse", "--show-toplevel"], env=env)
+    if top.returncode or _git(["rev-parse", "--show-toplevel"]).stdout != top.stdout:
         return None
     top = os.fsdecode(top.stdout.strip())
-    listed = _git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=top)
+    listed = _git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=top, env=env)
     if listed.returncode:
         return None
     digest = hashlib.sha256()
@@ -1150,23 +1182,55 @@ def _test_tree_digest():
         digest.update(rel.encode() + b"\0" + hashlib.sha256(body).digest())
     return top, digest.hexdigest()
 
+_RECHECK_MAX = 99999       # the largest --recheck-timeout: a huge one overflowed the wait for CMD (a mutbox --timeout has the same bound)
+# how far this run's limit / baseline may exceed a TIMEOUT record's: an identical rerun times its baseline a little differently.
+# It only ever decides whether a mutant is printed UNRESOLVED without a run, never a catch or a pass.
+_RATIO_SLACK = 1.1
+
+def _positive(x):
+    """Is X a finite number above 0 (a limit or a baseline)?"""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < math.inf
+
+def _by_command(listed):
+    """{command as a tuple: seconds} from [[argv, seconds], ...], the form of MUTATE_BASELINES; {} when it is not that."""
+    try:
+        return {tuple(cmd): seconds for cmd, seconds in listed or ()}
+    except (TypeError, ValueError):
+        return {}
+
+def _timeouts_told():
+    """What a --shards run told this worker about time limits, or {} (a plain run, or nothing readable)."""
+    try:
+        told = json.loads(_shard_timeouts)
+        return told if isinstance(told, dict) else {}
+    except ValueError:
+        return {}
+
 class _VerdictCache:
-    """CAUGHT and SURVIVED verdicts kept in DIR, one small file per mutation, named by a hash of: this cache's version, the mutated
-    file's bytes, OLD, NEW, all, the line, the command and every test file in the tree. Anything else (a source file other than the
-    mutated one, the environment) is not in the key: that is why the cache is off unless asked for."""
+    """CAUGHT, SURVIVED and TIMEOUT records kept in DIR, one small file per mutation, named by a hash of: this cache's version, the mutated
+    file's bytes, OLD, NEW, all, the line, the command, the directory it runs from (relative to the tree's top) and every test file in
+    the tree. Anything else (a source file other than the mutated one, the environment) is not in the key: that is why the cache is off unless asked for."""
     def __init__(self, directory, top, tests):
         self.dir, self.top, self.tests = directory, top, tests
         role = _shard_role[0]
+        self.reads_timeouts = role == "shard"
         self.write_survivors = role != "shard" and os.environ.get("MUTBOX_WORKER", "0") == "0"    # see put()
         self.reads = role != "recheck"      # see get()
 
     def key(self, m, data, cmd):
         where = os.path.relpath(os.path.realpath(m.file), os.path.realpath(self.top))      # the same in every --isolate copy
-        text = json.dumps([_CACHE_VERSION, where, hashlib.sha256(data).hexdigest(), m.old, m.new, bool(m.all), m.line, list(cmd), self.tests])
+        run_from = os.path.relpath(os.path.realpath(os.getcwd()), os.path.realpath(self.top))       # `sh check.sh` is another test elsewhere
+        text = json.dumps([_CACHE_VERSION, run_from, where, hashlib.sha256(data).hexdigest(), m.old, m.new, bool(m.all), m.line, list(cmd), self.tests])
         return hashlib.sha256(text.encode()).hexdigest()
 
-    def get(self, key):
-        """The stored (kind, exit), or None. The serial re-check reads nothing: it is there to run, and a catch a shard worker
+    def get(self, key, limit=None, baseline=None, command=()):
+        """The stored (kind, exit), or None. A TIMEOUT record is read only by a --shards worker, and only when LIMIT (the limit the
+        alone re-check would give this entry now) is at most _RATIO_SLACK times as generous as the one the mutant hit:
+        LIMIT / BASELINE <= stored limit / stored baseline x _RATIO_SLACK, BASELINE being the serial time of the entry's own command,
+        COMMAND, which must be the record's. LIMIT itself may not exceed the stored one by more than
+        _RATIO_SLACK either: the environment and most source files are not in the key, and a baseline they slowed would otherwise
+        buy the mutant more time under the same ratio.
+        The serial re-check reads nothing: it is there to run, and a catch a shard worker
         stored in this same run was made under load. A CAUGHT by the timeout is never stored, so one found here (another
         version's, a hand edit) is not read: it would skip the re-check a timeout catch must have."""
         if not self.reads:
@@ -1178,7 +1242,13 @@ class _VerdictCache:
                 return None
             if got["kind"] in ("CAUGHT", "SURVIVED") and isinstance(got["exit"], int) and not isinstance(got["exit"], bool):
                 return got["kind"], got["exit"]
-        except (OSError, ValueError, KeyError, TypeError):
+            if (got["kind"] == "TIMEOUT" and self.reads_timeouts and _positive(limit) and _positive(baseline)
+                    and _positive(got["limit"]) and _positive(got["baseline"])
+                    and got["command"] == list(command)
+                    and limit <= got["limit"] * _RATIO_SLACK
+                    and limit * got["baseline"] <= got["limit"] * baseline * _RATIO_SLACK):
+                return "TIMEOUT", TIMED_OUT
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):     # OverflowError: a hand-edited number too large for a float
             pass
         return None
 
@@ -1188,11 +1258,20 @@ class _VerdictCache:
         run do store one (a run that was given a MUTBOX_WORKER other than 0 from outside is taken for a worker, as before)."""
         if kind == "SURVIVED" and not self.write_survivors:
             return
+        self._write(key, {"kind": kind, "exit": code})
+
+    def put_timeout(self, key, limit, baseline, command):
+        """The mutant was killed at the limit in its shard and killed again alone at LIMIT. Only the serial re-check calls this.
+        Without a baseline or a limit there is nothing to compare a later run with, so nothing is stored."""
+        if _positive(baseline) and _positive(limit):
+            self._write(key, {"kind": "TIMEOUT", "exit": TIMED_OUT, "limit": limit, "baseline": baseline, "command": list(command)})
+
+    def _write(self, key, record):
         try:
             os.makedirs(self.dir, exist_ok=True)
             tmp = os.path.join(self.dir, f".{key}.{os.getpid()}.tmp")
             with open(tmp, "w") as fh:
-                json.dump({"kind": kind, "exit": code}, fh)
+                json.dump(record, fh)
             os.replace(tmp, os.path.join(self.dir, key + ".json"))
         except OSError:
             pass            # a cache that cannot be written is a cache that does not help, never a failed run
@@ -1259,9 +1338,12 @@ def batch(spec, cmd, remap=None):
             maps[tuple(c)] = (shape, (_js_coverage_map if _is_jsshape(shape) else _coverage_map)(shape, c))
         finally:
             _timeout[0] = batch_limit
-    caught = survived = not_run = 0
+    caught = survived = not_run = unresolved = 0
     verdicts = []
     cache = _open_cache()
+    told = _timeouts_told()
+    timed_out_in_shard = told.get("timedOut") if _shard_role[0] == "recheck" else None
+    baselines = _by_command(told.get("baselines"))
     for i, (m, c) in enumerate(zip(items, cmds), 1):
         label = f"{i}/{len(items)}"
         what = f"{m.tag()[1:]}{m.where()}: {m.old!r} -> {m.new!r}"
@@ -1276,9 +1358,15 @@ def batch(spec, cmd, remap=None):
             if names:
                 c = (_js_rebuild if _is_jsshape(shape) else _rebuild)(shape, names)
         key = cache.key(m, sources[id(m)], c) if cache and id(m) in sources else None
-        hit = cache.get(key) if key else None
+        alone = m.timeout if m.timeout is not None else told.get("limit")      # what the serial re-check gives this entry
+        baseline = baselines.get(tuple(cmds[i - 1]))      # of the entry's own command as given, before the coverage map narrows it
+        hit = cache.get(key, alone, baseline, cmds[i - 1]) if key else None
         if hit:
-            if hit[0] == "CAUGHT":
+            if hit[0] == "TIMEOUT":
+                unresolved += 1
+                verdicts.append(("UNRESOLVED", "the timeout repeated alone; cached"))
+                print(f"{label} UNRESOLVED {what} (exit {hit[1]}; the timeout repeated alone; cached)")
+            elif hit[0] == "CAUGHT":
                 caught += 1
                 verdicts.append(("CAUGHT", ""))
                 print(f"{label} CAUGHT {what} (exit {hit[1]}; cached)")
@@ -1318,6 +1406,8 @@ def batch(spec, cmd, remap=None):
             print(f"{label} CAUGHT {what} (exit {out.returncode})")
             if key and out.returncode != TIMED_OUT:     # a kill by the timeout says the suite hung, not that it noticed
                 cache.put(key, "CAUGHT", out.returncode)
+            elif key and getattr(out, "killed", False) and i in (timed_out_in_shard or ()):     # in its shard, and now alone
+                cache.put_timeout(key, alone, baseline, cmds[i - 1])
         else:
             survived += 1
             verdicts.append(("SURVIVED", ""))
@@ -1330,10 +1420,10 @@ def batch(spec, cmd, remap=None):
     for m, was in zip(items, originals):
         m.file = was
     write_report(items, verdicts)
-    return 2 if not_run else 1 if survived else 0
+    return 2 if not_run or unresolved else 1 if survived else 0
 
-def _git(args, cwd=None):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL)
+def _git(args, cwd=None, env=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, env=env)
 
 def _gitlock(top):
     """An exclusive lock for creating and removing the throwaway copies of this repo. Parallel --isolate
@@ -1471,8 +1561,9 @@ def _left_out(top, rel):
     return not os.path.isdir(os.path.join(top, rel))
 
 @contextlib.contextmanager
-def throwaway_copy(top, rev):
-    """A detached copy of the tree at REV, with the untracked files copied in and the ignored entries linked.
+def throwaway_copy(top, rev, ignored_too=True):
+    """A detached copy of the tree at REV, with the untracked files copied in and the ignored entries linked (IGNORED_TOO
+    false: left out, with any node_modules, for a copy that is sent to a box).
     Yields (copy, None), or (None, why) when git cannot make it; the copy is removed on the way out."""
     tmp = tempfile.mkdtemp(prefix="mutate-isolate-")
     copy = os.path.join(tmp, "tree")
@@ -1486,7 +1577,7 @@ def throwaway_copy(top, rev):
         untracked = _git(["ls-files", "-z", "--others", "--exclude-standard"], cwd=top).stdout.split(b"\0")
         for rel in filter(None, untracked):
             rel = os.fsdecode(rel)
-            if _left_out(top, rel):
+            if _left_out(top, rel) or not ignored_too and rel.split("/")[0] == "node_modules":
                 continue
             dst = os.path.join(copy, rel.rstrip("/"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1494,7 +1585,7 @@ def throwaway_copy(top, rev):
                 shutil.copytree(os.path.join(top, rel), dst, symlinks=True)
             else:
                 shutil.copy2(os.path.join(top, rel), dst, follow_symlinks=False)
-        ignored = _git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], cwd=top).stdout.split(b"\0")
+        ignored = _git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], cwd=top).stdout.split(b"\0") if ignored_too else []
         for rel in filter(None, ignored):
             rel = os.fsdecode(rel)
             whole, rel = not rel.endswith("/"), rel.rstrip("/")
@@ -1673,16 +1764,17 @@ def _in_own_copy(top, file_):
     ignored = _git(["check-ignore", "-q", "--", real[len(root):]], cwd=top)
     return ignored.returncode == 1           # 0 = ignored, anything else (128: git failed) is not a yes
 
-def _worker(k, slice_file, cmd, workdir, rev, token, number=None):
+def _worker(k, slice_file, cmd, workdir, rev, token, told, limit, number=None):
     """Start one `mutate --isolate --batch SLICE` worker with its own TMPDIR and worker number (K, or NUMBER for the
     re-check, which runs alone and so takes 0: a suite that adds the number to a port needs a whole number). Shard worker 0
     and the re-check share that number, so MUTATE_SHARD_ROLE says which one this is, and carries TOKEN, which the worker
-    prints on its last line when its batch is done (see _verdicts); the worker pops the variable before any CMD runs."""
+    prints on its last line when its batch is done (see _verdicts); the worker pops the variable before any CMD runs.
+    LIMIT is the worker's --timeout and TOLD what it is told about time limits (MUTATE_SHARD_TIMEOUTS, popped the same way)."""
     wd = os.path.join(workdir, f"w{k}")
     os.makedirs(os.path.join(wd, "tmp"))
     argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.realpath(__file__), "--isolate"]   # a worker runs as isolated as this one (mutbox's -I)
-    if _timeout[0] is not None:
-        argv += ["--timeout", repr(_timeout[0])]
+    if limit is not None:
+        argv += ["--timeout", repr(limit)]
     if _no_cov[0]:
         argv += ["--no-coverage-map"]
     if _per_test[0]:
@@ -1691,7 +1783,7 @@ def _worker(k, slice_file, cmd, workdir, rev, token, number=None):
         argv += ["--link-env"]
     argv += ["--batch", slice_file] + (["--", *cmd] if cmd else [])
     env = {**os.environ, "MUTBOX_WORKER": str(k if number is None else number), "TMPDIR": os.path.join(wd, "tmp"), "MUTATE_ISOLATE_REV": rev,
-           "MUTATE_SHARD_ROLE": ("shard" if number is None else "recheck") + ":" + token}
+           "MUTATE_SHARD_ROLE": ("shard" if number is None else "recheck") + ":" + token, "MUTATE_SHARD_TIMEOUTS": json.dumps(told)}
     outf, errf = tempfile.TemporaryFile("w+"), tempfile.TemporaryFile("w+")     # no name: its last line (see _verdicts) is not CMD's to find
     proc = subprocess.Popen(argv, cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env)
     _children.append(proc)
@@ -1717,6 +1809,111 @@ def _verdicts(rc, out, token):
     if rc not in (0, 1, 2) or len(lines) < 2 or lines[-1] != _DONE + token or not _SUMMARY.match(lines[-2]):
         return None
     return [(m.group(2), m.group(3)) for m in map(_VERDICT.match, lines[:-2]) if m]
+
+def _slot_hosts():
+    """MUTATE_RECHECK_HOSTS as a list, each entry once."""
+    return list(dict.fromkeys(h.strip() for h in _recheck_hosts[0].split(",") if h.strip()))
+
+def _no_slot(why):
+    """Say why the re-check stays on this machine although hosts are listed."""
+    sys.stderr.write(f"mutate: no remote re-check slot: {why}\n")
+
+class _Slot(subprocess.Popen):
+    """A remote slot's `mutbox run`, in a session of its own: a signal to it reaches its transport too."""
+    def send_signal(self, sig):
+        if self.returncode is None:
+            with contextlib.suppress(OSError):
+                os.killpg(self.pid, sig)
+
+def _start_slot(host, batch, cmd, copy, top, workdir, k, limit):
+    """`mutbox run` of BATCH (a slice, its ids rewritten) on HOST alone, from the snapshot COPY: (process, stdout, stderr, token)."""
+    wd = os.path.join(workdir, f"slot{k}")
+    os.makedirs(wd)
+    spec = os.path.join(wd, "batch.json")
+    with open(spec, "w") as fh:
+        json.dump(batch, fh)
+    token = os.urandom(16).hex()
+    argv = [sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutbox"), "run"]
+    if limit is not None:
+        argv += ["--timeout", str(math.ceil(limit))]      # the box's forced command takes a whole number
+    if _link_env[0]:
+        argv += ["--link-env"]
+    modules = os.path.join(top, "node_modules")
+    if os.path.isdir(modules):
+        argv += ["--node-modules", modules]      # a real folder: _recheck gives a linked one no slot
+    argv += [spec] + (["--", *cmd] if cmd else [])
+    env = {k: v for k, v in os.environ.items() if k not in ("MUTBOX_TRANSPORT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
+    env.update(MUTBOX_HOSTS=host, MUTBOX_JOB_TOKEN=token)
+    outf, errf = tempfile.TemporaryFile("w+", errors="replace"), tempfile.TemporaryFile("w+", errors="replace")     # a box's bytes
+    proc = _Slot(argv, cwd=copy, stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env, start_new_session=True)
+    _children.append(proc)
+    return proc, outf, errf, token
+
+def _slot_deadline(batch, limit, started, local_end):
+    """When a slot of BATCH, STARTED then, is given up on (time.monotonic). MUTATE_RECHECK_SLOT_WAIT seconds from its start when
+    set. With a limit for every entry: every run it can make at the longest one (each mutation twice, the flaky rerun; each
+    command's baseline and trace), plus a margin. Without, nothing bounds a run, so the local re-check, which ran from STARTED
+    to LOCAL_END, is the measure: the margin plus three times as long again."""
+    try:
+        return started + float(os.environ["MUTATE_RECHECK_SLOT_WAIT"])
+    except (KeyError, ValueError):
+        pass
+    limits = [e.get("timeout", limit) for e in batch]
+    if None in limits:
+        return local_end + _SLOT_MARGIN_S + 3 * (local_end - started)
+    commands = len({e.get("cmd") for e in batch})
+    return started + _SLOT_MARGIN_S + 2 * (len(batch) + commands) * max(limits)
+
+def _finish_slot(slot, deadline):
+    """Wait for a slot until DEADLINE: (exit code, stdout, stderr), exit None when it was stopped for taking too long."""
+    proc, outf, errf, _ = slot
+    try:
+        rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        rc = None
+    texts = []
+    for f in (outf, errf):
+        f.seek(0)
+        texts.append(f.read())
+        f.close()
+    return rc, texts[0], texts[1]
+
+def _slot_verdicts(rc, out, token, items):
+    """A slot's [(kind, rest)] for ITEMS (the entries it was sent, under the ids "slot-K", in this order) as the local re-check
+    would print them, or (None) why nothing it said can be used. The rule is the local worker's, the run's token on the last
+    line, and more: one line for each id on the mutation that id was sent for, only CAUGHT or SURVIVED (anything else was not
+    judged there), and a summary and exit code that say the same."""
+    if rc is None:
+        return None, "it took too long"
+    got = _verdicts(rc, out, token)
+    if got is None:
+        return None, f"no finished answer, exit {rc}"
+    lines = {}
+    for kind, rest in got:
+        rid = rest.partition("] ")[0].removeprefix("[")
+        lines[rid] = (kind, rest)
+    if len(got) != len(items) or len(lines) != len(items):
+        return None, f"{len(got)} verdict lines for {len(items)} mutations"
+    judged, survived = [], 0
+    for k, m in enumerate(items):
+        kind, rest = lines.get(f"slot-{k}", (None, ""))
+        sent = f"[slot-{k}] {m.where()}: {m.old!r} -> {m.new!r}"
+        tail = rest[len(sent):] if rest.startswith(sent) else None
+        if kind not in ("CAUGHT", "SURVIVED"):
+            return None, f"no CAUGHT or SURVIVED for a mutation it was sent ({kind or 'no line for its id'})"
+        if tail is None or not (re.fullmatch(r" \(exit \d+\)", tail) if kind == "CAUGHT" else tail == ""):
+            return None, "a verdict line is not about the mutation sent under its id"
+        survived += kind == "SURVIVED"
+        judged.append((kind, m.tag()[1:] + rest.removeprefix(f"[slot-{k}] ")))
+    if out.splitlines()[-2] != f"{len(items) - survived} caught, {survived} survived, 0 not run" or rc != (1 if survived else 0):
+        return None, "its summary or exit code does not match its lines"
+    return judged, ""
 
 def free_cores():
     """Cores the shards may use: MUTATE_FREE_CORES when set (tests, or a box with a fixed share), else the cpus less the
@@ -1744,9 +1941,75 @@ def _refuse_unshardable(top, items):
             return 2
     return None
 
-def sharded_batch(spec, cmd, n, cores=None):
+def _recheck(again_ids, raw, items, cmd, top, rev, workdir, limit, alone_here):
+    """Run the entries AGAIN_IDS again, alone: (exit code, stdout, stderr of the local run, {id: (kind, rest)}). With no hosts
+    listed, one local worker (ALONE_HERE) takes them all. With hosts, the ids are dealt over 1 + hosts slots: slot 0 is that
+    local worker, every other one a `mutbox run` on its host, one mutation at a time there, on the snapshot REV. Only a box's
+    SURVIVED is taken: what it calls CAUGHT (by the timeout too) is run here afterwards, since a box that lacks a file or runs
+    out of memory fails a test nothing noticed; so is the whole slice of a slot whose answer cannot be used (_slot_verdicts).
+    An id absent from the result was not judged by anyone."""
+    hosts, got = _slot_hosts(), {}
+    remote = []
+    if hosts and len(again_ids) > 1:
+        if os.path.realpath(os.getcwd()) != os.path.realpath(top):
+            _no_slot("the batch runs from a subdirectory, and a box runs it from the top of the tree")
+        elif _no_cov[0] or _per_test[0]:
+            _no_slot("a box is not given --no-coverage-map or --per-test")
+        elif os.path.islink(os.path.join(top, "node_modules")):      # followed, it can be any folder, secrets and all
+            _no_slot("node_modules is a symbolic link, and what it points at is not sent to a box")
+        elif limit is not None and limit > _RECHECK_MAX:
+            _no_slot(f"a box takes a --timeout of at most {_RECHECK_MAX}")
+        else:
+            n = min(1 + len(hosts), len(again_ids))
+            for k, host in enumerate(hosts[:n - 1], 1):
+                # an absolute path names a file of this machine's tree: it is judged here
+                ids = [i for i in again_ids[k::n] if not os.path.isabs(items[i - 1].file)]
+                if ids:
+                    remote.append((k, host, ids))
+    sent = {i for _, _, ids in remote for i in ids}
+    mine = [i for i in again_ids if i not in sent]
+    with contextlib.ExitStack() as copies:
+        slots = []
+        if remote:
+            try:
+                copy, why = copies.enter_context(throwaway_copy(top, rev, ignored_too=False))
+                if why:
+                    raise OSError(why)
+                for k, host, ids in remote:
+                    batch = [{**{f: v for f, v in raw[i - 1].items() if f != "label"}, "id": f"slot-{p}"} for p, i in enumerate(ids)]
+                    slots.append((host, ids, batch, time.monotonic(), _start_slot(host, batch, cmd, copy, top, workdir, k, limit)))
+            except (OSError, shutil.Error) as e:
+                _no_slot(str(e))
+                mine = [i for i in again_ids if i not in {x for _, ids, *_ in slots for x in ids}]
+        rc, out, err, here = alone_here("again", mine)
+        local_end = time.monotonic()
+        if rc == 3:
+            return rc, out, err, got
+        got.update(zip(mine, here or ()))
+        rerun = []
+        for host, ids, batch, started, slot in slots:
+            answer = _finish_slot(slot, _slot_deadline(batch, limit, started, local_end))
+            verdicts, why = _slot_verdicts(answer[0], answer[1], slot[3], [items[i - 1] for i in ids])
+            if verdicts is None:
+                said = (answer[2].strip().splitlines() or [""])[-1][:200]
+                said = "".join(c if c.isprintable() else "?" for c in said)      # the box's words must not drive the terminal
+                sys.stderr.write(f"mutate: re-check slot `{host}` failed ({why}{': ' + said if said else ''}); "
+                                 f"its {len(ids)} mutation{'' if len(ids) == 1 else 's'} are run again here\n")
+                rerun += ids
+            else:
+                got.update((i, v) for i, v in zip(ids, verdicts) if v[0] == "SURVIVED")
+                rerun += [i for i, (kind, _) in zip(ids, verdicts) if kind == "CAUGHT"]
+    if rerun:
+        rerun.sort()
+        again = alone_here("retry", rerun)
+        got.update(zip(rerun, again[3] or ()))
+        if here is not None or again[0] == 3:      # else the first run's words are the ones that say why nothing ran here
+            rc, out, err = again[:3]
+    return rc, out, err, got
+
+def sharded_batch(spec, cmd, n, cores=None, recheck_timeout=None):
     """--shards N: the isolated batch, run by N workers at once, printed as the serial run prints it. CORES (--cores) stands for the
-    idle cores when the caller has read them itself."""
+    idle cores when the caller has read them itself. RECHECK_TIMEOUT (--recheck-timeout) is the limit of the serial re-check only."""
     try:
         items = load_batch(spec)
     except ValueError as e:
@@ -1783,15 +2046,23 @@ def sharded_batch(spec, cmd, n, cores=None):
     refused = _refuse_unshardable(top, items)
     if refused:
         return refused
+    if rev == "HEAD":      # a tree with no edits: name the commit, so one made during the run reaches no worker or slot
+        rev = os.fsdecode(_git(["rev-parse", "--verify", "-q", "HEAD"], cwd=top).stdout.strip()) or rev
     workdir = tempfile.mkdtemp(prefix="mutate-shards-")
     token = os.urandom(16).hex()
+    alone = recheck_timeout if recheck_timeout is not None else _timeout[0]
+    try:
+        baselines = json.loads(_baselines)
+    except ValueError:
+        baselines = []
+    told = {"limit": alone, "baselines": baselines}
     try:
         workers = []
         for k in range(n):
             slice_file = os.path.join(workdir, f"slice{k}.json")
             with open(slice_file, "w") as fh:
                 json.dump(raw[k::n], fh)
-            workers.append(_worker(k, slice_file, cmd, workdir, rev, token))
+            workers.append(_worker(k, slice_file, cmd, workdir, rev, token, told, _timeout[0]))
         done = [_finish(w) for w in workers]
         for k, (rc, out, err) in enumerate(done):
             if rc == 3:
@@ -1816,40 +2087,52 @@ def sharded_batch(spec, cmd, n, cores=None):
         again_ids = sorted(i for i, (kind, rest) in results.items()
                            if kind == "SURVIVED" or kind == "CAUGHT" and rest.endswith(f"(exit {TIMED_OUT})"))
         if again_ids:
-            again = os.path.join(workdir, "again.json")
-            with open(again, "w") as fh:
-                json.dump([raw[i - 1] for i in again_ids], fh)
-            rc, out, err = _finish(_worker("again", again, cmd, workdir, rev, token, number=0))
-            got = _verdicts(rc, out, token)
+            timed_out = {i for i in again_ids if results[i][0] == "CAUGHT"}
+            def alone_here(name, ids):
+                """One local worker runs the entries IDS in turn: (exit code, stdout, stderr, verdicts or None)."""
+                path = os.path.join(workdir, f"{name}.json")
+                with open(path, "w") as fh:
+                    json.dump([raw[i - 1] for i in ids], fh)
+                told_it = {**told, "timedOut": [p for p, i in enumerate(ids, 1) if i in timed_out]}     # by position in the file
+                rc, out, err = _finish(_worker(name, path, cmd, workdir, rev, token, told_it, alone, number=0))
+                got = _verdicts(rc, out, token)
+                return rc, out, err, got if got and len(got) == len(ids) else None
+            rc, out, err, alone_got = _recheck(again_ids, raw, items, cmd, top, rev, workdir, alone, alone_here)
             if rc == 3:
                 sys.stderr.write(err or out); return 3
-            if got and len(got) == len(again_ids):
-                for i, (kind, rest) in zip(again_ids, got):
-                    was = results[i][0]
-                    if was == "SURVIVED" and kind == "CAUGHT":
+            for i in again_ids:
+                if i not in alone_got:
+                    continue
+                kind, rest = alone_got[i]
+                was = results[i][0]
+                if was == "SURVIVED" and kind == "CAUGHT" and rest.endswith(f"(exit {TIMED_OUT})"):
+                    # it passed in its shard and hung alone: the suite never failed, so there is no catch to show
+                    results[i] = ("UNRESOLVED", rest[:-1] + "; serial re-check: passed in its shard, killed by the timeout alone)")
+                elif was == "SURVIVED" and kind == "CAUGHT":
+                    results[i] = ("CAUGHT", rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
+                elif was == "CAUGHT" and kind == "SURVIVED":
+                    results[i] = ("SURVIVED", rest + " (serial re-check: the timeout did not repeat alone)")
+                elif was == "CAUGHT" and kind == "CAUGHT":   # only a timeout catch is re-run as CAUGHT (again_ids)
+                    if rest.endswith(f"(exit {TIMED_OUT})"):
+                        # timed out in its shard and timed out alone: the suite never said the change was noticed
+                        results[i] = ("UNRESOLVED", results[i][1][:-1] + "; the timeout repeated alone)")
+                    else:
+                        # killed in its shard (N suites at once), failed on its own: the suite noticed it
                         results[i] = ("CAUGHT", rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
-                    elif was == "CAUGHT" and kind == "SURVIVED":
-                        results[i] = ("SURVIVED", rest + " (serial re-check: the timeout did not repeat alone)")
-                    elif was == "CAUGHT" and kind == "CAUGHT":   # only a timeout catch is re-run as CAUGHT (again_ids)
-                        if rest.endswith(f"(exit {TIMED_OUT})"):
-                            # timed out in its shard and timed out alone: the suite never said the change was noticed
-                            results[i] = ("UNRESOLVED", results[i][1][:-1] + "; the timeout repeated alone)")
-                        else:
-                            # killed in its shard (N suites at once), failed on its own: the suite noticed it
-                            results[i] = ("CAUGHT", rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
-                    elif kind in ("NOT-RUN", "FLAKY") or was == "CAUGHT":
-                        # the run alone did not judge it (it could not run, or the unchanged tree failed too): a kill by the timeout
-                        # under load is no catch to keep, and a pass under load is what the re-check was there to confirm
-                        results[i] = (kind, rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
-            else:
+                elif kind in ("NOT-RUN", "FLAKY") or was == "CAUGHT":
+                    # the run alone did not judge it (it could not run, or the unchanged tree failed too): a kill by the timeout
+                    # under load is no catch to keep, and a pass under load is what the re-check was there to confirm
+                    results[i] = (kind, rest[:-1] + "; serial re-check)" if rest.endswith(")") else rest)
+            missed = [i for i in again_ids if i not in alone_got]
+            if missed:
                 # every CAUGHT in again_ids is a catch by the timeout: with no run alone, the suite never said it noticed
-                killed = [i for i in again_ids if results[i][0] == "CAUGHT"]
+                killed = [i for i in missed if results[i][0] == "CAUGHT"]
                 for i in killed:
                     results[i] = ("UNRESOLVED", results[i][1][:-1] + "; the serial re-check could not run)")
                 why = "\n".join(x for x in (_tail(subprocess.CompletedProcess([], 0, out)), err.strip()) if x) or f"exit {rc}"
                 shown = "they are shown as the shards found them" if not killed else (
                     f"{len(killed)} caught only by the timeout {'is' if len(killed) == 1 else 'are'} shown UNRESOLVED, the rest as the shards found them")
-                sys.stderr.write(f"mutate: the serial re-check of {len(again_ids)} mutation{'' if len(again_ids) == 1 else 's'} could not run; "
+                sys.stderr.write(f"mutate: the serial re-check of {len(missed)} mutation{'' if len(missed) == 1 else 's'} could not run; "
                                  f"{shown}:\n{why}\n")
         counts = {"CAUGHT": 0, "SURVIVED": 0, "NOT-RUN": 0, "FLAKY": 0, "UNRESOLVED": 0, "NO-COVERAGE": 0}
         for i in sorted(results):
@@ -1863,6 +2146,8 @@ def sharded_batch(spec, cmd, n, cores=None):
         return 2 if counts["NOT-RUN"] or counts["FLAKY"] or counts["UNRESOLVED"] else 1 if survived else 0
     finally:
         for c in _children:
+            if isinstance(c, _Slot) and c.poll() is None:      # a remote slot still going when the run ends
+                c.terminate()
             try:
                 c.wait(timeout=30)
             except subprocess.TimeoutExpired:
@@ -2013,6 +2298,7 @@ def check(spec, limits=False, cmd=None, judge=None):
 def main(argv):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _on_signal)
+    _recheck_hosts[0] = os.environ.pop("MUTATE_RECHECK_HOSTS", "")
     if not argv:
         sys.stderr.write(__doc__); return 2
     if argv[0] in ("-h", "--help"):
@@ -2022,10 +2308,10 @@ def main(argv):
     # Flags come before `--` in any order: --timeout SECS, --batch FILE.json, --check FILE.json, -a/--all,
     # --assertion-only.
     # What is left is FILE OLD NEW.
-    batch_file = check_file = shards = report = cores = None
+    batch_file = check_file = shards = report = cores = recheck_timeout = None
     all_ = assertion_only = isolate = limits = no_cov = judge = per_test = False
     while head:
-        if head[0] in ("--timeout", "--batch", "--check", "--shards", "--cores", "--report"):
+        if head[0] in ("--timeout", "--recheck-timeout", "--batch", "--check", "--shards", "--cores", "--report"):
             if len(head) < 2:
                 sys.stderr.write(f"mutate: {head[0]} wants a value\n"); return 2
             if head[0] == "--report":
@@ -2041,6 +2327,13 @@ def main(argv):
                         raise ValueError
                 except ValueError:
                     sys.stderr.write("mutate: --shards wants a whole number of at least 1\n"); return 2
+            elif head[0] == "--recheck-timeout":
+                try:
+                    recheck_timeout = float(head[1])
+                    if not 0 < recheck_timeout <= _RECHECK_MAX:
+                        raise ValueError
+                except ValueError:
+                    sys.stderr.write(f"mutate: --recheck-timeout wants a positive number of seconds, at most {_RECHECK_MAX}\n"); return 2
             elif head[0] == "--cores":
                 try:
                     cores = int(head[1])
@@ -2093,6 +2386,8 @@ def main(argv):
         sys.stderr.write("mutate: --shards works with --isolate --batch FILE.json only (each worker needs its own copy of the tree)\n"); return 2
     if cores is not None and shards is None:
         sys.stderr.write("mutate: --cores works with --shards only (it is the idle cores the shards are lowered to)\n"); return 2
+    if recheck_timeout is not None and shards is None:
+        sys.stderr.write("mutate: --recheck-timeout works with --shards only (it is the limit of their serial re-check)\n"); return 2
     if isolate and batch_file is None:
         sys.stderr.write("mutate: --isolate works with --batch FILE.json only\n"); return 2
     if _allow_conflicts[0] and not isolate:
@@ -2141,7 +2436,7 @@ def main(argv):
                                  + "; nothing was run\n")
                 return 2
         if isolate and shards and shards > 1:
-            return sharded_batch(batch_file, cmd, shards, cores)
+            return sharded_batch(batch_file, cmd, shards, cores, recheck_timeout)
         return isolated_batch(batch_file, cmd) if isolate else batch(batch_file, cmd)
     if not cmd:
         sys.stderr.write(__doc__); return 2

@@ -1211,5 +1211,38 @@ class HeldLockGoesToTheBox(unit.HeldLockGoesToTheBox):
         self.job("cancel", self.last_json(r)["job"])
 
 
+class CachedTimeouts(Base):
+    """A timeout is remembered by the baseline of the mutant's OWN command, not of the batch's slowest one."""
+
+    def test_a_slower_command_in_the_batch_does_not_make_a_stored_timeout_hide_a_survivor(self):
+        self.env.update({"MUTATE_JOB_TIMEOUT_FLOOR": "1", "MUTATE_FREE_CORES": "4"})
+        slow_mutant = {**self.mut("m1", "alpha", "ALPHA"), "cmd": "if grep -q ALPHA code.txt; then sleep 5; fi"}
+        fast = {**self.mut("m2", "beta", "BETA"), "cmd": "grep -q beta code.txt"}
+        first = self.last_json(self.job("gate", self.batch([slow_mutant, fast]), "--shards", "2", "--cache"))
+        self.assertEqual((first["unresolved"], first["caught"]), (1, 1), first)      # 5 s is over the 1 s limit: stored
+        slower = {**self.mut("m3", "alpha", "Alpha"), "cmd": "sleep 3; grep -q alpha code.txt"}      # raises the limit to 10 s
+        r = self.job("gate", self.batch([slow_mutant, fast, slower]), "--shards", "2", "--cache", "--max-wait", "50")
+        j = self.last_json(r)
+        self.assertEqual((j["unresolved"], [x["id"] for x in j["survivors"]]), (0, ["m1"]), j)      # m1 ran again, and passes
+
+    def test_a_command_the_coverage_map_narrows_to_the_same_one_does_not_reuse_the_record(self):
+        # both commands narrow to `unittest test_a`, so the key is the same; the second one's baseline and limit are larger
+        self.env.update({"MUTATE_JOB_TIMEOUT_FLOOR": "2", "MUTATE_FREE_CORES": "4"})
+        self.write("price.py", "def f(x):\n    return x + 1\ndef g(x):\n    return x\n")
+        for name, body in (("test_a", "self.assertEqual(price.f(1), 2)"), ("test_o", "pass"), ("test_slow", "time.sleep(3)")):
+            self.write(f"{name}.py", "import time, unittest, price\nclass T(unittest.TestCase):\n"
+                       f"    def test_it(self):\n        {body}\n")
+        subprocess.run(unit.GIT + ["-C", self.repo, "add", "-A"], check=True)
+        subprocess.run(unit.GIT + ["-C", self.repo, "commit", "-qm", "py"], check=True)
+        entries = [{"id": "m1", "file": "price.py", "old": "x + 1", "new": "x + 1 + (__import__('time').sleep(5) or 0)"},
+                   {"id": "m2", "file": "code.txt", "old": "beta", "new": "BETA", "cmd": "grep -q beta code.txt"}]
+        first = self.last_json(self.job("gate", self.batch(entries), "--shards", "2", "--cache", "--max-wait", "50",
+                                        "--cmd", "python3 -m unittest test_a test_o"))
+        self.assertEqual((first["unresolved"], first["caught"]), (1, 1), first)
+        j = self.last_json(self.job("gate", self.batch(entries), "--shards", "2", "--cache", "--max-wait", "50",
+                                    "--cmd", "python3 -m unittest test_a test_o test_slow"))
+        self.assertEqual((j["unresolved"], [x["id"] for x in j["survivors"]]), (0, ["m1"]), j)
+
+
 if __name__ == "__main__":
     unittest.main()

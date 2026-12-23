@@ -198,9 +198,20 @@ for `mutate-job --cache`, or the directory `MUTATE_VERDICT_CACHE` names).
 
 Run the same batch again after a small change, and only the mutants whose inputs changed run again: `mutate-job gate
 mutants.json --cache ...` (or `MUTATE_VERDICT_CACHE=DIR` for `mutate --batch`) stores each CAUGHT or SURVIVED verdict under a
-hash of the mutated file, the change, the command and every test file in the tree, and the job's JSON line says how many it
+hash of the mutated file, the change, the command, the directory it runs from (relative to the top of the tree, so worktrees of
+one clone share verdicts) and every test file in the tree, and the job's JSON line says how many it
 `reused`. A changed source file other than the mutated one is not in the hash, so use it for the rounds of one pull request,
-not across branches.
+not across branches. Use relative paths in the command: one that names a worktree by absolute path, run from another, tests
+the first one's files and can get the other's verdict. Repositories that share one `MUTATE_VERDICT_CACHE` directory can share
+verdicts when everything in the hash is equal, so give each its own.
+
+With `--shards`, a survivor or a timeout catch is run once more, alone. `mutate-job` gives that run its own limit, the one
+not widened for the shards (`mutate --recheck-timeout S`). If the mutant timed out in its shard and again alone, `--cache`
+remembers it with that limit and the baseline of the mutant's own command, and a later sharded run prints it
+**UNRESOLVED** without running it. It is never counted as caught and the run still exits 2. It runs again when the limit,
+or the limit over the baseline, is more than 10% larger than it was (the slack absorbs timing jitter between identical
+runs), when the command, its directory, a test file or the mutated file changes, or once the cache is deleted. Other
+source files and environment variables are not compared.
 
 When the text you want to change appears more than once, give the entry a `line`:
 
