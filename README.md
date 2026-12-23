@@ -22,9 +22,15 @@ decide what to break. bugbait is mainly for the other job: you already know whic
 because a reviewer or a coding agent proposed them for this diff. Its own `mutation-generate` is small: a handful of
 operators, Python only, including scripts with no `.py` suffix.
 
-In a survey of their documentation and some of their source in November 2026, we saw no way to hand any of these a list
-of `{file, old, new}` edits and have it run exactly those. universalmutator comes closest, since it rewrites source text,
-but it is a generator. That survey was not exhaustive and these tools change, so check their current docs.
+bugbait is a runner for mutants you name or generate: a batch runs in a throwaway copy of your tree, in shards, and each
+survivor runs again serially. It can also use a remote worker, prove that a test kills a mutant, check a coding agent's
+edits from a Stop hook, and scan a whole repo. Other tools do parts of this.
+[seeitfail](https://github.com/Marshal-GG/seeitfail) also takes exact old-to-new edits in any language, and each can name
+the failure it expects, which bugbait's cannot. [mutaprobe](https://github.com/atul48kumar90/mutaprobe),
+[mutdiff](https://github.com/AmerAlali/mutdiff) and [MissedCase](https://github.com/DevModee/missedcase) ship agent Stop
+hooks, mutaprobe's for several agents; bugbait's is for Claude Code only.
+[mutation-agent](https://github.com/trbarron/mutation-agent) proves generated tests on the functions a Python diff
+changed. We read these in December 2026, not exhaustively, and they change, so check their current docs.
 
 ## 🧰 What's in the tackle box
 
