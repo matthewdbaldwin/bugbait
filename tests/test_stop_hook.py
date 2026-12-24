@@ -380,7 +380,7 @@ class Allows(Base):
     def test_only_test_files_or_other_languages_changed_is_silent(self):
         self.write("tests/test_calc.py", TEST_V2)
         self.write("README.md", "hi\n")
-        self.write("app.js", "let x = 1\n")
+        self.write("app.rb", "x = 1\n")
         r = self.hook()
         self.assertAllowed(r)
         self.assertEqual(self.asked(), 0)

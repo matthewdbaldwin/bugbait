@@ -109,8 +109,9 @@ Under a temporary `HOME`, add `MUTBOX_ALLOW_OTHER_HOME=1`: `mutbox` cannot tell 
 ## Read this before you give a worker a key
 
 **Whoever holds the worker key can run any code as the worker user**: the batch names the test command, and the tree is
-the caller's. The forced command limits how the worker is started, not what your tests do. There is no sandbox and no
-network restriction. Use a dedicated machine or VM, a dedicated user with no sudo, and no credentials on the box.
+the caller's. The forced command limits how the worker is started, not what your tests do. There is no sandbox, and no
+network restriction unless you ask for one (`EGRESS`, below). Use a dedicated machine or VM, a dedicated user with no
+sudo, and no credentials on the box.
 
 ## Installing a worker
 
@@ -122,6 +123,44 @@ The box needs Linux with systemd and OpenSSH server, Python 3.12+ and git. From 
 It creates the user `mutbox`, installs the tools root-owned in `/opt/mutbox`, makes `/var/lib/mutbox`, caps the user's
 memory (`MEMORY_MAX`, default 3G; `CPU_QUOTA` optional), and puts your key, forced to `mutbox-ssh`, in the root-owned
 `/etc/ssh/mutbox_authorized_keys`. It edits sshd's config and reloads it, so read the script first.
+
+### A box the worker shares with other services
+
+A dedicated box is still the safe choice. On a shared one, two things matter:
+
+- **The worker's uid must be its own.** A uid is only a number: a container whose image runs as uid 1001 and a host user
+  with uid 1001 are the same user to the kernel, so a test could stop or kill that container's processes. The installer
+  refuses when a process outside the worker's own slice has the worker's uid (real, effective or saved), names it, and
+  installs nothing more. Give the worker a free uid while no job runs (`usermod -u N mutbox`, then `chown -R mutbox` its
+  home and `/var/lib/mutbox`) and run the installer again at once: it moves the memory cap to the new uid's slice and
+  loads an installed egress rule for the new uid, which until then restricts nothing. The check runs at install time
+  only, so run the installer again after you add a service to the box. It also refuses a cron job or system service
+  that runs as the worker: the worker's processes belong in its own login sessions.
+- **`EGRESS=no-private` keeps the worker off the box's neighbours.** Connections the worker user's processes open to
+  these addresses are rejected: private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`), carrier-NAT (`100.64/10`),
+  link-local (`169.254/16`, `fe80::/10`, which covers cloud metadata, plus `168.63.129.16`), multicast and broadcast
+  (`224/4`, `ff00::/8`, `255.255.255.255`) and reserved (`0/8`, `192.0.0/24`, `198.18/15`, `240/4`). Loopback and the
+  internet stay open. `EGRESS_DENY_LOCAL_PORTS=8080,8081` also closes TCP ports on every address of the box itself:
+  services it runs, or publishes from a container.
+
+      sudo EGRESS=no-private EGRESS_DENY_LOCAL_PORTS=8080,8081 mutbox/install-worker.sh
+
+  It is an nftables table of its own (`inet mutbox_egress`, in `/etc/mutbox/egress.nft`), loaded at boot by
+  `mutbox-egress.service`, and again by `nftables.service` itself each time it starts, reloads or stops (a drop-in,
+  `nftables.service.d/50-mutbox-egress.conf`), since each of those flushes every table; no other rule on the box is
+  touched. A bare `nft flush ruleset` by hand still removes it until `systemctl restart mutbox-egress`. The worker's subordinate uids and gids (`/etc/subuid`, `/etc/subgid`) are removed, because a socket opened
+  under one of them is not the worker's to the rule. `EGRESS=off` removes the rule. A run with no `EGRESS` keeps an
+  installed rule and its ports, and loads it again. What it does not do:
+  - It does not limit the internet, loopback ports you did not list, or UDP on the box's own addresses.
+  - It does not cover neighbours with public addresses: a LAN or container network that uses global IPv6, or public
+    IPv4, is as reachable as the internet.
+  - It matches sockets the worker user owns. A setuid program on the box that connects on a user's behalf is outside it.
+  - It breaks name lookups if the box's resolver is itself at a private address (`/etc/resolv.conf`); a local stub such
+    as `127.0.0.53` is fine.
+  - It is not checked by `mutbox health`. If the table is flushed by hand (`nft flush ruleset`) or the unit fails at
+    boot, the worker runs unrestricted until the unit is restarted; `nft list table inet mutbox_egress` shows whether
+    it is loaded, and running the installer again loads and checks it.
+  - A suite that needs a database or service on the LAN goes red on this worker, as it would with no network.
 
 On the caller, add to `~/.ssh/config`:
 
@@ -235,6 +274,7 @@ So a count of 0 does not prove the box is clean; `ps -u mutbox` on the box does.
 
 ## Removing a worker
 
+    sudo EGRESS=off mutbox/install-worker.sh      # only if EGRESS was used: the rule names a uid, and would apply to its next owner
     sudo rm /etc/ssh/sshd_config.d/50-mutbox.conf /etc/ssh/mutbox_authorized_keys
     sudo sshd -t && sudo systemctl reload ssh
     sudo rm /etc/systemd/system/user-"$(id -u mutbox)".slice.d/50-mutbox.conf

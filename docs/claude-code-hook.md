@@ -1,7 +1,7 @@
 # A Claude Code hook that mutation-tests what the agent just changed
 
 `bin/bugbait-stop-hook` is a [Claude Code Stop hook](https://code.claude.com/docs/en/hooks). When the agent is about to
-end its turn, it mutation-tests the Python source files changed in your working tree and, if any mutant survives, hands
+end its turn, it mutation-tests the Python, JavaScript and TypeScript source files changed in your working tree and, if any mutant survives, hands
 the survivors back to the agent so it can write the missing test before it finishes.
 
 It is **opt-in**: installing bugbait puts the script on your `PATH` and does nothing else. Claude Code runs it only
@@ -12,7 +12,8 @@ when a settings file says so.
 1. Reads the hook's JSON on stdin. If `stop_hook_active` is true (Claude Code is already continuing because of a Stop
    hook), or the hook is running inside itself, it exits at once. It never blocks twice in a row.
 2. Lists the changed source files: `git diff` against `HEAD` (override with `BUGBAIT_HOOK_BASE`) plus untracked files that
-   are not ignored. Only non-empty Python files (`*.py`, or a name with no suffix whose first line is a `#!` naming
+   are not ignored. Only non-empty Python files and [JavaScript and TypeScript](#javascript-and-typescript) files are listed: Python
+   files (`*.py`, or a name with no suffix whose first line is a `#!` naming
    python) that are not tests (`test_*.py`, `*_test.py`, `conftest.py`, anything
    under `tests/`, `test/` or `__tests__/`). A test file is never mutated. A symlinked source, or one under a symlinked
    directory, is skipped with a note: the temporary copy can keep such a link pointing at the real file.
@@ -47,6 +48,33 @@ when a settings file says so.
    `old` can be a small fragment of the line. A survivor that cannot be matched to its entry is listed with `mutate`'s
    own line. Lines are added when the cap left candidates out and when the tree was not restored.
 8. Otherwise lets the turn end, with a one-line `systemMessage` when something is worth saying.
+
+## JavaScript and TypeScript
+
+`.js .jsx .mjs .cjs .ts .tsx .mts .cts` files are checked the same way (canary, budget, file cap, one block), with these
+differences. Tests, anything under `tests/`, `test/`, `__tests__/`, `__mocks__/` or `e2e/`, and `.d.ts` files are not mutated.
+
+- **Mutants come from the model only.** There are no rules for these languages yet, so with no model configured such a
+  file is skipped with a note.
+- **Runner:** the nearest `package.json` above the file that depends on `vitest` or `jest` (vitest when it has both),
+  and the nearest `node_modules/.bin` binary. Nothing is installed. An `esbuild` or `typescript` must be in reach too, so
+  that `mutate --check` can refuse a mutant that does not parse or compiles to the same code.
+- **Tests:** files named `*.test.*` or `*.spec.*`, or files in `__tests__/` that declare a `test`, `it` or `describe`
+  (helpers there are not run), of the same package. At most 3, and the note
+  says when more were found. First the tests added or edited since `BUGBAIT_HOOK_BASE` (untracked ones too), whether
+  or not they import the file: a route test often loads the whole app. Then the others that have the file's name (not
+  for `index`) or import it by a relative path or `@/`. In each group, those come first that have the name or import
+  it, then by name before import, then the nearest. Imports are read from the text: no bundler aliases but `@/`, and no re-exports are followed. A changed test that
+  never loads the file is run too; if none of the chosen tests loads it, the canary says so and the file is skipped.
+- **`e2e` and `integration` tests are never chosen:** those under a directory with `e2e` or `integration` as a word
+  of its name (`e2e-tests/`, `db-integration/`, and so a `crm-integration/` package too, which is then never checked),
+  and those named
+  `x.e2e.test.js` or `x.integration.test.js`, in any case. With vitest, which takes a path as a part of a path, a test
+  whose path is part of one of theirs is left out too. A test of that kind under another name is not recognised. Mutated code runs against whatever the chosen tests connect to:
+  a test that writes to a real database or service will do so with broken code.
+- **Command:** `node_modules/.bin/jest --ci --runInBand --runTestsByPath FILE..` or `CI=true node_modules/.bin/vitest
+  run FILE..`, from the package's directory. The CI settings stop the run of your unchanged tree from writing new
+  snapshot files into it. `BUGBAIT_HOOK_TEST_CMD` is for Python files and is not used here.
 
 ## Which tests run
 
@@ -154,9 +182,12 @@ about a file checked in an earlier one, and is not a statement that every change
 | No changed source file (only tests, other languages, ignored or empty files) | `no-changes` | Allow | none | yes |
 | Every changed file already dealt with | `already-checked` | Allow | none | - |
 | Source is a symlink, or under one | `symlink` | File skipped, never written | "FILE skipped: it is a symlink, or under one" | no |
-| Changed file with no test module | `no-test` | File skipped | "no test module found for FILE" | no |
-| File's diff over 20000 characters, `BUGBAIT_HOOK_MAX_DIFF` unset | (in the note) | The model gets it in parts; the generator reads it whole | "the model saw K of N parts of FILE's diff" when some were left | only if the budget left parts out |
-| File's diff over a `BUGBAIT_HOOK_MAX_DIFF` you set | `huge-diff` | Not sent to the model; the generator reads it whole | "FILE not sent to the model: its diff is over BUGBAIT_HOOK_MAX_DIFF (N)", or "... BUGBAIT_HOOK_MAX_DIFF is 0" | no |
+| Changed file with no test module | `no-test` | File skipped | "no test module found for FILE" ("no test file" for JavaScript and TypeScript) | no |
+| A JavaScript or TypeScript file and no model configured | `no-model` | File skipped | "FILE skipped: mutants for JavaScript and TypeScript need a model" | no, until a model is set |
+| No `package.json` above it depends on vitest or jest, or the runner is not installed | `no-runner` | File skipped | "FILE skipped: ..." | no |
+| No `esbuild` or `typescript` to check its mutants with | `no-checker` | File skipped, nothing sent | "FILE skipped: no esbuild or typescript to check mutants with" | no |
+| File's diff over 20000 characters, `BUGBAIT_HOOK_MAX_DIFF` unset | (in the note) | The model gets it in parts; the generator reads it whole (Python only) | "the model saw K of N parts of FILE's diff" when some were left | only if the budget left parts out |
+| File's diff over a `BUGBAIT_HOOK_MAX_DIFF` you set | `huge-diff` | Not sent to the model; the generator reads it whole (Python only: a JavaScript or TypeScript file then gets no mutant) | "FILE not sent to the model: its diff is over BUGBAIT_HOOK_MAX_DIFF (N)", or "... BUGBAIT_HOOK_MAX_DIFF is 0" | no |
 | Only pytest can run the module's tests and `python3` cannot find it | `no-runner` | File skipped | "FILE skipped: TEST needs pytest, which python3 cannot import" | no, until the command changes |
 | The test command runs no test (exit 5) | `no-tests` | Nothing mutated | "no mutants run for FILE: its test command ran no tests" | noted again |
 | More changed files than `BUGBAIT_HOOK_MAX_FILES` | (in the note) | Newest N are tested | "N more changed file(s) not tested" | yes |
@@ -170,10 +201,10 @@ about a file checked in an earlier one, and is not a statement that every change
 | The tests pass with the file made unimportable, or it is not UTF-8 | `not-imported` | File skipped, nothing sent | "the tests do not run the copy of FILE" | noted again |
 | The canary gets no verdict (flaky tests, say) | `canary-failed` | File skipped, nothing sent | "the canary for FILE got no verdict ..." | noted again |
 | Baseline red (the test module already fails) | `baseline-red` | Nothing mutated | "no mutants run for FILE: baseline red ..." | noted again |
-| The model cannot be reached or run, or its reply holds no list | `propose-failed` | The generator's verdict stands | "mutation-propose could not run for FILE (its error)" | no |
-| Model too slow | `propose-timeout` | The generator's verdict stands | "the model did not answer in time for FILE" | only if the budget shortened the wait |
-| Every proposed entry rejected by `mutate --check`, or in another file | `propose-empty` | The generator's verdict stands | "no usable mutant proposed for FILE" | no |
-| Batch file missing or unreadable after a good exit | `propose-invalid` | The generator's verdict stands | "mutation-propose wrote no usable batch for FILE" | no |
+| The model cannot be reached or run, or its reply holds no list | `propose-failed` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "mutation-propose could not run for FILE (its error)" | no |
+| Model too slow | `propose-timeout` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "the model did not answer in time for FILE" | only if the budget shortened the wait |
+| Every proposed entry rejected by `mutate --check`, or in another file | `propose-empty` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "no usable mutant proposed for FILE" | no |
+| Batch file missing or unreadable after a good exit | `propose-invalid` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "mutation-propose wrote no usable batch for FILE" | no |
 | Another `mutate-job` refusal (bad batch, limits, died, cancelled) | `job-problem` | Nothing counted | "no mutants run for FILE: PROBLEM" | noted again if from the canary, else no |
 | Run outlasts the budget, or the job-cap kills it | `job-timeout` | Job cancelled (`mutate` restores its files); survivors it had printed are handed back (`survived`, and the file blocks once; the reason says how far it got, and later turns repeat that without running it again), nothing else is judged and the model is not asked after it. A model run stopped this way, or with mutants that got no verdict, leaves the file not clean | "... timed out and was cancelled after D of N mutants had a verdict", or with survivors "only D of N mutants for FILE had a verdict before the budget ran out" | without survivors, only if another file or the heavy lock took part of the budget; else noted again if it was the canary |
 | `mutate-job`'s result cannot be read | `result-unreadable` | Nothing claimed | "... could not be read ..." | yes |
@@ -194,13 +225,13 @@ job that runs on until its `--job-cap`.
 ## What it deliberately does not do
 
 - Install itself, edit settings, or run unless you configure it.
-- Mutate or send test files, or any file other than the changed Python sources. Other languages are not handled yet.
+- Mutate or send test files, or any file other than the changed Python, JavaScript and TypeScript sources.
 - Block more than once per stop, or wait past its budget by more than the few seconds it takes to cancel a job.
 - Use a mutation box or any other machine, even if `mutbox` is set up.
 - Send anything anywhere unless a model is configured.
 - Guess a test command beyond `unittest` and `pytest`, or install either. `BUGBAIT_HOOK_TEST_CMD` (run from the repo
   root; `{test}` becomes the module's repo-relative path, and nothing else in your command changes) replaces both.
-- Run more than one test module per file, or follow `conftest.py` or `sys.path` changes to work out an import.
+- Run more than one Python test module per file, or follow `conftest.py` or `sys.path` changes to work out an import.
 - Run the full suite, or judge equivalent mutants (a survivor may be one; the agent decides).
 - Know which changes belong to this turn. It tests what differs from `HEAD` and has not been dealt with in this session.
 - Report a file it skipped as clean.
@@ -213,7 +244,8 @@ job that runs on until its `--job-cap`.
    `BUGBAIT_HOOK_BASE` to the branch point.
 2. **Blocking.** `decision: block` is used because it puts the survivors in front of the agent before the turn ends.
    `stop_hook_active` bounds it to once.
-3. **Languages.** Python only. JavaScript needs a runner choice and its own tests.
+3. **Languages.** Python has rule-based mutants; JavaScript and TypeScript have the model's only, until there are rules
+   for them. The runners' own related-test commands are not used: they can pick far more files than test the change.
 4. **Generator first, model optional.** A model asked for a few mutants can miss the obvious ones: for
    `return 0 if total >= 50 else 5`, tested only with 100, one caught mutant reads as "all caught" while `>=` to `>` and
    `5` to `6` survive. Rules give the same mutants every time, locally. The model, only the one already configured for

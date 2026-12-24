@@ -12,6 +12,9 @@ stdout: nothing, or one JSON line: {"decision": "block", "reason": TEXT} (surviv
 Exit 0 always. The hook never blocks twice in a row (stop_hook_active), never runs inside itself (BUGBAIT_HOOK_ACTIVE),
 and any failure of its own ends in "allow".
 
+JavaScript and TypeScript files are checked too, with the model's mutants only, against up to three test files run by the
+package's vitest or jest (bugbait/jshook.py chooses them; docs/claude-code-hook.md has the rules).
+
 The generator is rule based and local: with no model set nothing is sent anywhere. With one set (BUGBAIT_ASK_CMD, or
 BUGBAIT_MODEL_URL and BUGBAIT_MODEL), each file's diff, in parts of up to 20000 characters when it is longer than that
 (a BUGBAIT_HOOK_MAX_DIFF you set is a cap instead: a longer diff is not sent), also goes to `mutation-propose`, after the generator's mutants have run; the model's mutants that the generator did not already make
@@ -57,7 +60,7 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))   # a checkout: the repo root, for bugbait/
-from bugbait import limits  # noqa: E402
+from bugbait import jshook, limits  # noqa: E402
 GUARD = "BUGBAIT_HOOK_ACTIVE"
 TEST_DIRS = {"tests", "test", "__tests__"}
 KEEP_SESSIONS = 20
@@ -144,29 +147,37 @@ def is_python(path):
     return first.startswith(b"#!") and b"python" in first
 
 
+def changed_names(root, base, has_base):
+    """Every file added or edited since BASE, untracked ones included. With no commit, only the untracked and staged."""
+    names = set(ls_files(root, *UNTRACKED))
+    if has_base:
+        names |= set(git(root, "diff", "--name-only", "--diff-filter=ACMR", "--no-ext-diff", "-z", base, "--").stdout.split("\0"))
+    else:
+        names |= ls_files(root)
+    return frozenset(names)
+
+
 def changed_files(root, base):
-    """Changed (or new, untracked) source files, most recently written first, and whether BASE is a commit.
+    """Changed (or new, untracked) source files, most recently written first, whether BASE is a commit, and the names of
+    all that changed.
 
     A base that does not resolve stops the run: taking every file as changed would send unchanged source to the model.
     The one exception is the default HEAD in a repository with no commit yet, where every file is new."""
     has_base = resolves(root, base)
     if not has_base and (base != "HEAD" or git(root, "rev-list", "-n1", "--all", check=False).stdout.strip()):
         raise Stop("bad-base", "BUGBAIT_HOOK_BASE %s does not resolve to a commit; nothing tested or sent" % short(base, 60))
-    names = set()
-    if has_base:
-        names |= set(git(root, "diff", "--name-only", "--diff-filter=ACMR", "--no-ext-diff", "-z", base, "--").stdout.split("\0"))
-    else:
-        names |= ls_files(root)
-    names |= ls_files(root, *UNTRACKED)
+    names = changed_names(root, base, has_base)
     out, links = [], []
     for n in sorted(names):
         path = os.path.join(root, n)          # an empty file (a new __init__.py, say) has nothing to mutate
-        if not (not is_test_path(n) and os.path.isfile(path) and os.path.getsize(path) and is_python(path)):
+        if not (os.path.isfile(path) and os.path.getsize(path)):
+            continue
+        if not (jshook.is_source(n) if jshook.is_js(n) else not is_test_path(n) and is_python(path)):
             continue
         # a link, or a file under a linked directory: the copy of the tree can keep it pointing at the real file
         (links if os.path.realpath(path) != path else out).append(n)
     out.sort(key=lambda n: (-os.path.getmtime(os.path.join(root, n)), n))
-    return out, links, has_base
+    return out, links, has_base, names
 
 
 # the prefixes are spelled out: mutation-generate reads the paths, whatever diff.noprefix and the like say
@@ -608,7 +619,8 @@ def canary(run, source, cmd):
         return result("not-imported", "%s skipped: it is not UTF-8" % source)
     path = os.path.join(run.workdir, "canary.json")
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump([{"file": source, "old": text, "new": with_canary(text)}], fh)
+        broken = jshook.with_canary(text) if jshook.is_js(source) else with_canary(text)
+        json.dump([{"file": source, "old": text, "new": broken}], fh)
     res, rc, out = gate(run, path, cmd, source)
     if out:
         return out
@@ -928,7 +940,8 @@ def check_file(run, source, cmd, diff):
     out = canary(run, source, cmd)
     if out:
         return dict(out, untested=True)
-    if os.environ.get("BUGBAIT_HOOK_GENERATE", "").strip() == "0":
+    # no rules for JavaScript or TypeScript yet: the model's mutants are the only ones
+    if jshook.is_js(source) or os.environ.get("BUGBAIT_HOOK_GENERATE", "").strip() == "0":
         return model_mutants(run, source, cmd, diff, [])
     batch = os.path.join(run.workdir, "generated.json")
     entries = []
@@ -970,14 +983,49 @@ def quiet():
         signal.signal(sig, signal.SIG_IGN)
 
 
-def current_key(root, source):
-    """SOURCE's test module (None when there is none), the command that runs it ("" when there is none) and the key of
-    what would be checked now."""
+def current_key(root, source, changed):
+    """(the command that tests SOURCE, the key of what would be checked now, why it cannot be checked, a note on which
+    tests run). Why is (outcome, note), or None."""
     if os.path.realpath(os.path.join(root, source)) != os.path.join(root, source):
-        return None, "", "link:" + os.path.realpath(os.path.join(root, source))
+        return "", "link:" + os.path.realpath(os.path.join(root, source)), None, ""
+    if jshook.is_js(source):
+        return js_key(root, source, changed)
     test = find_test_module(root, source)
     cmd = test_command(root, source, test) if test else ""
-    return test, cmd, state_key(root, cmd, *([source, test] if test else [source]))
+    key = state_key(root, cmd, *([source, test] if test else [source]))
+    skip = None
+    if not test:
+        skip = ("no-test", "no test module found for " + source)
+    elif not cmd:
+        skip = ("no-runner", "%s skipped: %s needs pytest, which python3 cannot import" % (source, test))
+    return cmd, key, skip, ""
+
+
+def js_key(root, source, changed):
+    """current_key for a JavaScript or TypeScript file. BUGBAIT_HOOK_TEST_CMD is a Python command and is not used."""
+    def skipped(outcome, note):
+        return "", state_key(root, outcome, source), (outcome, note), ""
+    if not model_configured():
+        return skipped("no-model", source + " skipped: mutants for JavaScript and TypeScript need a model")
+    found = jshook.runner_package(root, source)
+    if not found:
+        return skipped("no-runner", source + " skipped: no package.json above it depends on vitest or jest")
+    package, runner = found
+    binary = jshook.installed(root, package, "node_modules/.bin/" + runner)
+    if not binary:
+        return skipped("no-runner", "%s skipped: %s is not installed (no node_modules/.bin/%s)" % (source, runner, runner))
+    if not jshook.has_checker(root, source):
+        return skipped("no-checker", source + " skipped: no esbuild or typescript to check mutants with")
+    tests, left_out = jshook.find_tests(root, source, package, runner, ls_files(root) | ls_files(root, *UNTRACKED), changed)
+    if not tests:
+        note = "no test file found for " + source
+        if left_out:
+            note += " (%d under e2e/ or integration/ left out)" % left_out
+        return skipped("no-test", note)
+    run = tests[:jshook.MAX_TESTS]
+    said = "%s: %d of %d test files run" % (source, len(run), len(tests)) if len(run) < len(tests) else ""
+    cmd = jshook.command(package, runner, binary, run)
+    return cmd, state_key(root, cmd, source, *run), None, said
 
 
 def work(payload, started):
@@ -992,7 +1040,7 @@ def work(payload, started):
     asked = env_int("BUGBAIT_HOOK_BUDGET", 300)
     budget = max(asked, BUDGET_FLOOR)
     deadline = started + budget
-    files, links, has_base = changed_files(root, base)
+    files, links, has_base, names = changed_files(root, base)
     if not files and not links:
         raise Stop("no-changes")
     store = Store(root)
@@ -1019,7 +1067,7 @@ def work(payload, started):
 
     try:
         for source in links:
-            key = current_key(root, source)[2]
+            key = current_key(root, source, names)[1]
             if not settled(source, key):
                 remember(source, key)
                 notes.append("%s skipped: it is a symlink, or under one" % source)
@@ -1032,18 +1080,17 @@ def work(payload, started):
                     outcomes.append("budget")
                     break
                 try:
-                    test, cmd, key = current_key(root, source)
+                    cmd, key, skip, said = current_key(root, source, names)
                     if settled(source, key):
                         continue
                     before = str(seen.get(source, "")).split("\n", 1)
                     if before[0] == "~" + key:
                         still.append(before[-1])
                         continue
-                    if not cmd:
+                    if skip:
                         remember(source, key)
-                        notes.append("%s skipped: %s needs pytest, which python3 cannot import" % (source, test) if test
-                                     else "no test module found for " + source)
-                        outcomes.append("no-runner" if test else "no-test")
+                        outcomes.append(skip[0])
+                        notes.append(skip[1])
                         continue
                     if tested >= max_files:
                         skipped_cap += 1
@@ -1056,6 +1103,8 @@ def work(payload, started):
                     run.first, run.waited = not tested, False
                     tested += 1
                     r = check_file(run, source, cmd, diff)
+                    if said:
+                        capped.append(said)
                 except Stop:
                     raise
                 except Exception as e:                  # this file only: what is already found still counts

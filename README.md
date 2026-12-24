@@ -45,7 +45,7 @@ changed. We read these in December 2026, not exhaustively, and they change, so c
 | 📦 `mutate-job` | A whole batch as one detached job: checks it, times a baseline, sets the timeout, prints one JSON line. Great for scripts and agents that should wait, not poll. |
 | 📡 `mutbox` | Ships your working tree and batch to another machine and brings the verdicts home. |
 | ✍️ `mutation-propose` | Asks a model (any OpenAI-style server, or any command) to draft the batch for a diff, and keeps only the entries `mutate --check` accepts. Optionally logs counts of how each proposer's mutants fared and feeds the worst classes back into its prompt. [Setup and troubleshooting](docs/drafting-mutants.md). |
-| 🪝 `bugbait-stop-hook` | An opt-in Claude Code Stop hook: mutation-tests the changed lines of the Python files the agent edited (generated mutants, no model needed) and hands survivors back before the turn ends. [Setup and design](docs/claude-code-hook.md). |
+| 🪝 `bugbait-stop-hook` | An opt-in Claude Code Stop hook: mutation-tests the changed lines of the Python files the agent edited (generated mutants, no model needed) and of JavaScript and TypeScript files (model mutants, run with vitest or jest) and hands survivors back before the turn ends. [Setup and design](docs/claude-code-hook.md). |
 | 🔐 `mutbox-ssh` | The SSH forced command on a worker: it starts `mutbox worker`, or for `mutbox health` the fixed `worker-health` and `worker-smoke`, and nothing else. |
 | 🏗️ `mutbox/install-worker.sh` | Sets up a worker box. |
 
@@ -391,7 +391,7 @@ skip into a failure. CI installs neither. What each file covers:
 | `mutation-generate`, `mutation-propose`, `judge-score` | `test_mutation_generate`, `test_mutation_propose`, `test_judge`, `test_judge_seed` |
 | `mutate-job`, `mutbox`, worker install | `test_mutate_job`, `test_mutate_job_integration`, `test_mutbox`, `test_mutbox_health`, `test_mutbox_health_integration`, `test_mutbox_worker_install` |
 | `bugbait scan`, `revert`, `prove` | `test_scan`, `test_revert`, `test_prove`, `test_prove_integration` |
-| the stop hook | `test_stop_hook`, `test_stop_hook_integration` |
+| the stop hook | `test_stop_hook`, `test_stop_hook_integration`, `test_stop_hook_js` |
 | the benchmarks (QuixBugs, real bugs) | `test_benchmark`, `test_quixbugs`, `test_quixbugs_integration`, `test_realbugs` |
 | packaging | `test_packaging` |
 
