@@ -10,22 +10,111 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # a push to main has a group of its own: a cancelled or replaced run would leave its change to mutate untested,
+  # since the next push compares from that commit, not from the last one tested
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
-  tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  # our runners take the private repo only: the public copy of this file always stays GitHub-hosted
+  # the pull request from fix/isolate-remove-sigterm runs GitHub-hosted as a whole: it changes what a stop signals
+  shard:
+    runs-on: ${{ github.head_ref != 'fix/isolate-remove-sigterm' && github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
+      # the downloaded Python only finds its own library through LD_LIBRARY_PATH: a process with a clean environment (a
+      # mutbox worker) then loads the box's older one, and `import ctypes` fails. Our runners test with the box's Python
+      - name: Use the box's Python on our runners
+        if: runner.environment == 'self-hosted'
+        run: |
+          /usr/bin/python3 -m venv --without-pip "$RUNNER_TEMP/venv"
+          python3 -m pip --python "$RUNNER_TEMP/venv/bin/python" install pip
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=" >> "$GITHUB_ENV"
       - name: Install pytest, and setuptools to build the wheel
         run: python3 -m pip install pytest 'setuptools>=77'
+      # the real runners the Stop hook's tests drive: the versions in the lockfile, no install scripts
+      - name: Install jest and vitest
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: tests/js-runners
       - name: Full suite
         env:
           REQUIRE_PYTEST: '1'
           REQUIRE_WHEEL_BUILD: '1'
-        run: cd tests && python3 -B -m unittest discover -p 'test_*.py'
+          REQUIRE_NODE: '1'
+          REQUIRE_JS_RUNNERS: '1'
+          SHARD: ${{ matrix.shard }}
+        # every third test by name, so the slow ones spread over the three jobs
+        run: |
+          cd tests && python3 -B -c '
+          import os, sys, unittest
+          def flat(s):
+              for t in s:
+                  yield from flat(t) if isinstance(t, unittest.TestSuite) else [t]
+          found = sorted(flat(unittest.defaultTestLoader.discover(".", "test_*.py")), key=lambda t: t.id())
+          found = [t for t in found if not t.id().startswith("test_mutate_stop_integration.")]  # job `stop` runs these
+          mine = found[int(os.environ["SHARD"])::3]
+          print(f"shard {os.environ["SHARD"]}: {len(mine)} of {len(found)} tests")
+          ran = unittest.TextTestRunner(warnings="default").run(unittest.TestSuite(mine))
+          sys.exit(not (mine and ran.wasSuccessful()))
+          '
+  # the stop tests signal real process trees, so they skip everywhere but GitHub's own machines: `stop` below runs them
+  changes:
+    runs-on: ${{ github.head_ref != 'fix/isolate-remove-sigterm' && github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      stop: ${{ steps.diff.outputs.stop }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        # a list that cannot be worked out (a new branch, a rewritten one) runs them
+        run: |
+          if list=$(git diff --name-only --no-renames "$BASE" HEAD) &&
+             ! grep -qxE 'bin/mutate|bin/bugbait|tests/git_scrub\.py|tests/test_mutate_stop_integration\.py|\.github/workflows/tests\.yml' <<<"$list"
+          then stop=false; else stop=true; fi
+          echo "stop=$stop" | tee -a "$GITHUB_OUTPUT"
+  stop:
+    needs: changes
+    if: needs.changes.outputs.stop == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Stop tests
+        run: |
+          cd tests && python3 -B -c '
+          import faulthandler, sys, unittest
+          faulthandler.dump_traceback_later(900, exit=True)
+          import test_mutate_stop_integration as module
+          ran = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(module))
+          count = ran.testsRun - len(ran.skipped)
+          print(f"{count} stop tests ran")
+          sys.exit(not (count and ran.wasSuccessful()))
+          '
+  tests:
+    if: always()
+    needs: [shard, changes, stop]
+    runs-on: ${{ github.head_ref != 'fix/isolate-remove-sigterm' && github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - env:
+          SHARD: ${{ needs.shard.result }}
+          CHANGES: ${{ needs.changes.result }}
+          WANTED: ${{ needs.changes.outputs.stop }}
+          STOP: ${{ needs.stop.result }}
+        run: |
+          test "$SHARD $CHANGES" = "success success"
+          test "$WANTED $STOP" = "true success" || test "$WANTED $STOP" = "false skipped"

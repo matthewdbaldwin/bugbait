@@ -294,6 +294,94 @@ class JsCoverage(unittest.TestCase):
             self.assertEqual([c for c in self.lines() if "--coverage" in c], [], sub)
 
 
+def _load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_") + "_mod", os.path.join(os.path.dirname(MUTATE), name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class BelowTheTop(unittest.TestCase):
+    """A command that first changes into a subfolder (`cd web && jest ...`, or a form mutate-job lifts a batch from web/ into) is
+    narrowed as the same command run in web/ is. The repo of JsCoverage is web/, and mutate runs one folder above it."""
+    lines, ran_tests = JsCoverage.lines, JsCoverage.ran_tests
+    CMD = "node_modules/.bin/jest --runInBand a.test.js b.test.js"
+    CAUGHT, UNCOVERED = ("a - b", "a + b", 5), ("a * b", "a + b", 8)
+
+    def setUp(self):
+        JsCoverage.setUp(self)
+        self.top = os.path.join(self.tmp.name, "top")
+        os.mkdir(self.top)
+        os.rename(self.repo, os.path.join(self.top, "web"))
+        self.repo = os.path.join(self.top, "web")
+        self.calls = os.path.join(self.repo, "calls.log")
+        self.job = _load("mutate-job")
+
+    def batch(self, entries, cmd=None):
+        spec = os.path.join(self.tmp.name, "batch.json")
+        with open(spec, "w") as fh:
+            json.dump(entries, fh)
+        path = os.path.join(self.repo, "node_modules", ".bin") + os.pathsep + os.environ["PATH"]
+        return subprocess.run([sys.executable, MUTATE, "--batch", spec, *(["--", *cmd] if cmd else [])], text=True, capture_output=True,
+                              timeout=60, cwd=self.top, env={**os.environ, "PATH": path})
+
+    def entries(self, **extra):
+        return [{"file": "web/src.js", "old": old, "new": new, "line": line, **extra} for old, new, line in (self.CAUGHT, self.UNCOVERED)]
+
+    def assert_narrowed(self, r):
+        out = r.stdout + r.stderr
+        self.assertRegex(r.stdout, r"(?m)^1/2 CAUGHT ", out)
+        self.assertRegex(r.stdout, r"(?m)^2/2 NO-COVERAGE .*no test module executed line 8; not run", out)
+        self.assertEqual(self.ran_tests("jest")[-2], ["a.test.js"], out)      # the selected run, then its unchanged rerun
+
+    def test_an_entry_cmd_with_cd_is_narrowed(self):
+        for cmd in ("cd web && " + self.CMD, "cd -- web && FOO=1 " + self.CMD, "cd './web' && " + self.CMD):
+            with self.subTest(cmd=cmd):
+                open(self.calls, "w").close()
+                self.assert_narrowed(self.batch(self.entries(cmd=cmd)))
+
+    def test_a_lifted_entry_cmd_is_narrowed(self):
+        lifted = self.job.lift_batch([{**e, "file": "src.js"} for e in self.entries(cmd=self.CMD)], "web")
+        self.assert_narrowed(self.batch(lifted))
+
+    def test_the_lifted_shared_cmd_is_narrowed(self):
+        for inner in (self.CMD.split(), ["sh", "-c", self.CMD]):
+            with self.subTest(inner=inner):
+                open(self.calls, "w").close()
+                self.assert_narrowed(self.batch(self.entries(), ["sh", "-c", self.job.LIFTED_CMD, "web", *inner]))
+
+    def test_an_entry_cmd_that_already_changed_folder_is_narrowed_once_lifted(self):
+        os.rename(self.repo, os.path.join(self.top, "app"))
+        os.mkdir(os.path.join(self.top, "web"))
+        os.rename(os.path.join(self.top, "app"), os.path.join(self.top, "web", "app"))
+        self.repo = os.path.join(self.top, "web", "app")
+        self.calls = os.path.join(self.repo, "calls.log")
+        lifted = self.job.lift_batch([{**e, "file": "app/src.js"} for e in self.entries(cmd="cd app && " + self.CMD)], "web")
+        self.assert_narrowed(self.batch(lifted))
+
+    def test_a_coverage_run_names_its_folder_in_pwd(self):
+        jest = os.path.join(self.repo, "node_modules", ".bin", "jest")
+        fake = os.path.join(self.tmp.name, "jest")      # the fake tells its runner from its file name
+        os.rename(jest, fake)
+        log = os.path.join(self.tmp.name, "pwd.log")
+        with open(jest, "w") as fh:      # in Python: a shell would put a wrong PWD right by itself
+            fh.write(f"#!{sys.executable}\nimport os, sys\nif '--coverage' in sys.argv:\n"
+                     f"    open({log!r}, 'a').write(os.environ.get('PWD', '') + '\\n')\n"
+                     f"os.execv({fake!r}, [{fake!r}, *sys.argv[1:]])\n")
+        os.chmod(jest, 0o755)
+        self.assert_narrowed(self.batch(self.entries(cmd="cd web && " + self.CMD)))
+        with open(log) as fh:
+            self.assertEqual({os.path.realpath(p) for p in fh.read().splitlines()}, {os.path.realpath(self.repo)})
+
+    def test_anything_more_than_cd_and_one_command_runs_whole(self):
+        for cmd in (f"cd web && {self.CMD} && true", f"cd web && {self.CMD}; true", f"cd web; {self.CMD}", f"cd web || exit 1 && {self.CMD}"):
+            with self.subTest(cmd=cmd):
+                open(self.calls, "w").close()
+                r = self.batch(self.entries(cmd=cmd))
+                self.assertNotIn("NO-COVERAGE", r.stdout, r.stdout + r.stderr)
+                self.assertEqual([c for c in self.lines() if "--coverage" in c], [], r.stderr)
+
+
 def _real(runner):
     """The real RUNNER's path: node_modules/.bin of the directory MUTATE_TEST_NODE_MODULES names, else PATH; None when there is none."""
     root = os.environ.get("MUTATE_TEST_NODE_MODULES")

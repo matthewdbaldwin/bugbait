@@ -9,7 +9,9 @@ EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 CANARY = 'throw new Error("bugbait canary");\n'
 MAX_TESTS = 3
 TEST_DIRS = {"tests", "test", "__tests__", "__mocks__", "e2e"}
-LEFT_OUT = {"e2e", "integration"}       # these may reach a real database or service: mutated code must not
+# e2e and integration tests may reach a real database or service: mutated code must not
+DATA_TESTS = ({"db", "integration"}, {"api", "integration"})   # db-integration/, api-integration/: tests wherever they are
+TEST_WORDS = {"test", "tests", "testing", "spec", "specs"}   # in a directory's name, they say that it holds tests
 NAMED_TEST = re.compile(r"\.(test|spec)\.[^./]+$")
 # a file under __tests__/ with no such name is a test only if it declares one: a helper run alone fails jest
 DECLARES = re.compile(r"(?<![\w.$])(?:test|it|describe)(?:\.\w+)*\s*[(`]")
@@ -30,12 +32,23 @@ def is_source(path):
 
 
 def left_out(path):
-    """Is PATH a test that may reach a real service: in an e2e or integration directory (e2e-tests/ too), or named
-    x.e2e.test.js or x.integration.test.js, in any case? A feature folder such as crm-integration/ is left out as well:
-    skipping a test that was safe costs a check, running one that was not costs data."""
+    """Is PATH a test that may reach a real service, going by its names in any case? One named x.e2e.test.js or
+    x.integration.test.js, or in a directory with the word e2e (e2e-tests/, web-e2e/), or in a test directory for
+    integration: one named integration, db-integration or api-integration, or with a test word too
+    (integration-tests/), or below a test directory. Another directory with integration in its name, such as
+    crm-integration/, is a feature folder and its tests are run."""
     *directories, name = path.lower().split("/")
-    words = {w for d in directories for w in re.split(r"[^a-z0-9]+", d)} | set(name.split(".")[1:-1])
-    return bool(LEFT_OUT & words)
+    if {"e2e", "integration"} & set(name.split(".")[1:-1]):
+        return True
+    among_tests = False
+    for directory in directories:
+        words = set(re.split(r"[^a-z0-9]+", directory)) - {""}
+        holds_tests = bool(words & TEST_WORDS)
+        if "e2e" in words or "integration" in words and (
+                words == {"integration"} or words in DATA_TESTS or holds_tests or among_tests):
+            return True
+        among_tests = among_tests or holds_tests
+    return False
 
 
 def with_canary(text):

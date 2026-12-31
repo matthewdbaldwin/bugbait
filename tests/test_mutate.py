@@ -1,5 +1,6 @@
 """Tests for bin/mutate: it must report whether a test notices a change, and ALWAYS put the file back."""
 import fcntl
+import importlib.util
 import io
 import json
 import os
@@ -275,6 +276,36 @@ class Mutate(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
         self.assertEqual(self.content(), "alpha\nbeta\n")
 
+    def test_a_failing_command_that_leaves_a_child_behind_keeps_its_exit_status(self):
+        # The child holds the output pipe, so CMD has ended and is not yet waited for while mutate reaps orphans.
+        for flags in ((), ("--timeout", "20")):
+            with self.subTest(flags=flags):
+                r = subprocess.run([sys.executable, MUTATE, *flags, self.f, "alpha", "ALPHA", "--", "sh", "-c",
+                                    f"if grep -q ALPHA {self.f}; then sleep 1 & exit 1; fi"],
+                                   text=True, capture_output=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)     # CAUGHT
+                self.assertIn("CAUGHT", r.stdout)
+
+    def test_a_caller_that_imported_mutate_is_not_left_the_reaper_of_orphans(self):
+        # In a helper process: the flag belongs to the whole process, so the test runner must not be the one that sets it.
+        probe = ("import ctypes, importlib.machinery, importlib.util, sys\n"
+                 "loader = importlib.machinery.SourceFileLoader('m', sys.argv[1])\n"
+                 "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('m', loader))\n"
+                 "loader.exec_module(m)\n"
+                 "def flag():\n"
+                 "    got = ctypes.c_int(9)\n"
+                 "    ctypes.CDLL(None).prctl(37, ctypes.byref(got), 0, 0, 0)\n"
+                 "    return got.value\n"
+                 "ctypes.CDLL(None).prctl(36, int(sys.argv[2]), 0, 0, 0)\n"
+                 "m._run(['true'])\n"
+                 "ran = flag()\n"
+                 "m._run(['/no/such/program'])\n"
+                 "print(ran, flag())\n")
+        for before in ("0", "1"):
+            with self.subTest(before=before):
+                r = subprocess.run([sys.executable, "-B", "-c", probe, MUTATE, before], text=True, capture_output=True, timeout=30)
+                self.assertEqual(r.stdout, f"{before} {before}\n", r.stderr)
+
     def test_a_crash_that_is_not_a_verdict_exits_2_not_1(self):
         import importlib.machinery, importlib.util
         loader = importlib.machinery.SourceFileLoader("mutate_under_test", MUTATE)
@@ -300,6 +331,179 @@ class Mutate(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
         self.assertFalse(os.path.exists(marker), "CMD ran although the change was never written")
         self.assertEqual(self.content(), "alpha\nbeta\n")
+
+
+class RestoreAfterAStop(unittest.TestCase):
+    """apply_and_run's restore once a stop has put the file back: CMD is played in process, so no signal is sent."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.f = os.path.join(tmp.name, "code.txt")
+        with open(self.f, "wb") as fh:
+            fh.write(b"alpha\n")
+        loader = importlib.machinery.SourceFileLoader("restore_mutate", MUTATE)
+        self.mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(self.mod)
+        patch = unittest.mock.patch.object(self.mod.tempfile, "tempdir", tmp.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def stop_then(self, cleanup, before=lambda: None):
+        """What _on_signal does while CMD runs (restore, keeping the copy), then CMD's cleanup, then CMD ends.
+        BEFORE is a cleanup that wrote ahead of that first restore."""
+        def run(cmd):
+            self.mod._commands.append(cmd)
+            before()
+            try:
+                self.mod._restore_now[0](keep=True)
+            except self.mod.NoRestore:
+                pass      # as _on_signal does
+            self.mod._commands.remove(cmd)
+            cleanup()
+        err = io.StringIO()
+        with unittest.mock.patch.object(self.mod, "_run", run), unittest.mock.patch.object(self.mod.sys, "stderr", err):
+            kind, out = self.mod.apply_and_run(self.f, "alpha", "ALPHA", False, ["cmd"])
+        return kind, out, err.getvalue()
+
+    def rewrite(self, data=b"rewritten\n"):
+        with open(self.f, "wb") as fh:
+            fh.write(data)
+
+    def at(self, name):
+        return os.path.join(os.path.dirname(self.f), name)
+
+    def saved(self):
+        return sorted(n for n in os.listdir(os.path.dirname(self.f)) if ".orig" in n)
+
+    def test_a_file_the_cleanup_rewrote_gets_the_original_back_and_the_rewrite_is_saved(self):
+        kind, _, err = self.stop_then(self.rewrite)
+        self.assertEqual((kind, self.read(self.f)), ("ran", b"alpha\n"))
+        orig, copy = self.saved()
+        self.assertTrue(copy.startswith(orig + ".") and copy.endswith(".rewritten"), copy)
+        self.assertEqual((self.read(self.at(orig)), self.read(self.at(copy))), (b"alpha\n", b"rewritten\n"))
+        self.assertEqual(os.stat(self.at(copy)).st_mode & 0o777, 0o600)
+        self.assertEqual(err, f"mutate: {self.f} was changed by the stopped command; the original is put back. The changed "
+                              f"copy is saved at {self.at(copy)} and the original at {self.at(orig)}\n")
+
+    def test_a_cleanup_write_ahead_of_the_first_restore_is_saved_too(self):
+        for name, cleanup, held in (("only then", lambda: None, [b"early\n"]),
+                                    ("and again", self.rewrite, [b"early\n", b"rewritten\n"])):
+            with self.subTest(name):
+                for old in self.saved():
+                    os.remove(self.at(old))
+                kind, _, err = self.stop_then(cleanup, before=lambda: self.rewrite(b"early\n"))
+                self.assertEqual((kind, self.read(self.f)), ("ran", b"alpha\n"))
+                orig, *copies = self.saved()
+                self.assertEqual(sorted(self.read(self.at(n)) for n in copies), held)
+                for n in (orig, *copies):
+                    self.assertIn(self.at(n), err)
+
+    def test_a_restore_that_fails_after_a_copy_was_saved_names_that_copy(self):
+        patches = []
+        def broken(*args, **kwargs):
+            patches.append(unittest.mock.patch.object(*args, **kwargs))
+            patches[-1].start()
+        def stop_patches():
+            while patches:
+                patches.pop().stop()
+        self.addCleanup(stop_patches)
+        def linked():
+            os.remove(self.f)
+            os.symlink(self.at("elsewhere"), self.f)
+        def unreadable():
+            self.rewrite()
+            broken(self.mod, "open", side_effect=PermissionError(13, "Permission denied"), create=True)
+        def disk_full():
+            self.rewrite()
+            broken(self.mod.tempfile, "mkstemp", side_effect=OSError(28, "No space left on device"))
+        for cleanup in (linked, unreadable, disk_full):
+            with self.subTest(cleanup.__name__):
+                for name in os.listdir(os.path.dirname(self.f)):
+                    os.remove(self.at(name))
+                with open(self.f, "wb") as fh:
+                    fh.write(b"alpha\n")
+                kind, out, _ = self.stop_then(cleanup, before=lambda: self.rewrite(b"early\n"))
+                stop_patches()
+                orig, copy = self.saved()
+                self.assertEqual(kind, "norestore")
+                self.assertIn(f"the original is saved at {self.at(orig)} and the changed copy at {self.at(copy)}", out)
+
+    def test_a_partial_copy_that_cannot_be_removed_still_reports_the_failed_restore(self):
+        full = OSError(28, "No space left on device")
+        def half_written(fd, mode):
+            fh = real(fd, mode)
+            fh.write = unittest.mock.Mock(side_effect=full)
+            return fh
+        real = os.fdopen
+        with unittest.mock.patch.object(self.mod.os, "fdopen", half_written), \
+                unittest.mock.patch.object(self.mod.os, "unlink", side_effect=OSError(30, "Read-only file system")):
+            kind, out, _ = self.stop_then(self.rewrite)
+        self.assertEqual(kind, "norestore")
+        self.assertIn("that copy could not be saved: No space left on device", out)
+        self.assertEqual(self.read(self.f), b"rewritten\n")
+
+    def test_a_rewrite_that_cannot_be_saved_is_not_overwritten(self):
+        full = OSError(28, "No space left on device")
+        real = os.fdopen
+        def half_written(fd, mode):
+            fh = real(fd, mode)
+            fh.write = unittest.mock.Mock(side_effect=full)
+            return fh
+        for name, patch in (("not made", lambda: unittest.mock.patch.object(self.mod.tempfile, "mkstemp", side_effect=full)),
+                            ("half written", lambda: unittest.mock.patch.object(self.mod.os, "fdopen", half_written))):
+            with self.subTest(name):
+                for old in self.saved():
+                    os.remove(self.at(old))
+                self.rewrite(b"alpha\n")
+                broken = patch()
+                def cleanup():
+                    self.rewrite()
+                    broken.start()
+                try:
+                    kind, out, _ = self.stop_then(cleanup)
+                finally:
+                    broken.stop()
+                self.assertEqual((kind, self.read(self.f)), ("norestore", b"rewritten\n"))
+                (orig,) = self.saved()     # no part of a copy is left
+                self.assertEqual(out, f"mutate: FAILED TO RESTORE {self.f} (it was changed by the stopped command, and that "
+                                      f"copy could not be saved: No space left on device); the original is saved at {self.at(orig)}")
+                self.assertEqual(self.read(self.at(orig)), b"alpha\n")
+
+    @NOT_ROOT
+    def test_a_file_the_cleanup_made_unreadable_is_not_overwritten(self):
+        self.addCleanup(os.chmod, self.f, 0o600)
+        def cleanup():
+            self.rewrite()
+            os.chmod(self.f, 0o200)
+        kind, out, _ = self.stop_then(cleanup)
+        os.chmod(self.f, 0o600)
+        self.assertEqual((kind, self.read(self.f)), ("norestore", b"rewritten\n"))
+        self.assertIn("could not be read (Permission denied)", out)
+
+    @NOT_ROOT
+    def test_a_failed_write_back_names_the_saved_rewrite(self):
+        self.addCleanup(os.chmod, self.f, 0o600)
+        def cleanup():
+            self.rewrite()
+            os.chmod(self.f, 0o400)
+        kind, out, _ = self.stop_then(cleanup)
+        orig, copy = self.saved()
+        self.assertEqual(kind, "norestore")
+        self.assertIn(f"the original is saved at {self.at(orig)} and the changed copy at {self.at(copy)}", out)
+
+    def test_a_file_the_cleanup_left_mutated_deleted_or_empty_leaves_no_copy(self):
+        def write(data):
+            with open(self.f, "wb") as fh:
+                fh.write(data)
+        for name, cleanup in (("untouched", lambda: None), ("mutated again", lambda: write(b"ALPHA\n")),
+                              ("emptied", lambda: write(b"")), ("deleted", lambda: os.remove(self.f))):
+            with self.subTest(name):
+                kind, _, err = self.stop_then(cleanup)
+                self.assertEqual((kind, self.read(self.f), self.saved(), err), ("ran", b"alpha\n", [], ""))
 
 
 class MutateBatch(unittest.TestCase):
@@ -3894,6 +4098,79 @@ def test_p(n):
         self.assertIn("1/1 SURVIVED", r.stdout)
 
 
+class MutateCoverageMapBelowTheTop(unittest.TestCase):
+    """The unittest and pytest maps for `cd web && ...`: as for the same command run in web/."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.web = os.path.join(self.tmp.name, "web")
+        for d in ("pkg", "tests"):
+            os.makedirs(os.path.join(self.web, d))
+            self.write(f"{d}/__init__.py", "")
+        self.write("pkg/lib.py", LIB)
+
+    def write(self, rel, text):
+        with open(os.path.join(self.web, rel), "w") as fh:
+            fh.write(text)
+
+    def assert_narrowed(self, cmd, extra_env=None):
+        entries = [{"file": "web/pkg/lib.py", "old": "return x + 1", "new": "return x + 2 #MUT", "cmd": cmd},
+                   {"file": "web/pkg/lib.py", "old": "return x - 1", "new": "return x + 1 #MUT", "cmd": cmd}]
+        spec = os.path.join(self.tmp.name, "b.json")
+        with open(spec, "w") as fh:
+            json.dump(entries, fh)
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("PYTEST")}, **(extra_env or {})}
+        r = subprocess.run([sys.executable, MUTATE, "--batch", spec], cwd=self.tmp.name, text=True, capture_output=True, timeout=180, env=env)
+        out = r.stdout + r.stderr
+        self.assertRegex(r.stdout, r"(?m)^1/2 CAUGHT ", out)
+        self.assertRegex(r.stdout, r"(?m)^2/2 NO-COVERAGE .*no test module executed line 13; not run", out)
+        with open(os.path.join(self.web, "runs.log")) as fh:
+            self.assertEqual([l.split()[0] for l in fh.read().splitlines() if l.endswith(" M")], ["tests.test_a"], out)
+
+    def test_unittest(self):
+        self.both_tests()
+        self.assert_narrowed("cd -- web && python3 -m unittest tests.test_a tests.test_b")
+
+    def both_tests(self):
+        self.write("tests/test_a.py", TEST_MODULE.replace("BODY", "self.assertEqual(lib.f(1), 2)"))
+        self.write("tests/test_b.py", TEST_MODULE.replace("BODY", "self.assertEqual(lib.g(2), 4)"))
+
+    def test_cdpath_does_not_take_the_cmd_to_another_folder(self):
+        self.both_tests()
+        decoy = os.path.join(self.tmp.name, "decoy")
+        os.makedirs(os.path.join(decoy, "web"))
+        self.assert_narrowed("cd web && python3 -m unittest tests.test_a tests.test_b", {"CDPATH": decoy})
+
+    def test_dot_dot_after_a_symlink_is_the_folder_the_shell_enters(self):
+        self.both_tests()
+        os.makedirs(os.path.join(self.tmp.name, "elsewhere", "inner"))
+        os.symlink(os.path.join(self.tmp.name, "elsewhere", "inner"), os.path.join(self.web, "ln"))
+        self.assert_narrowed("cd web/ln/.. && python3 -m unittest tests.test_a tests.test_b")
+
+    def test_the_traced_run_names_its_folder_in_pwd(self):
+        log = os.path.join(self.tmp.name, "pwd.log")
+        body = f"open({log!r}, 'a').write(os.environ.get('PWD', '') + '\\n'); self.assertEqual(lib.f(1), 2)"
+        self.write("tests/test_a.py", "import os\n" + TEST_MODULE.replace("BODY", body))
+        self.write("tests/test_b.py", TEST_MODULE.replace("BODY", "self.assertEqual(lib.g(2), 4)"))
+        self.assert_narrowed("cd web && python3 -m unittest tests.test_a tests.test_b")
+        with open(log) as fh:
+            self.assertEqual({os.path.realpath(p) for p in fh.read().splitlines()}, {os.path.realpath(self.web)})
+
+    def test_pytest_files_and_a_directory(self):
+        if not _has_pytest():
+            if os.environ.get("REQUIRE_PYTEST"):
+                self.fail("REQUIRE_PYTEST is set and pytest cannot be imported")
+            self.skipTest("pytest is not installed")
+        self.write("tests/test_a.py", PYTEST_MODULE.replace("ARGS", "").replace("BODY", "assert lib.f(1) == 2"))
+        self.write("tests/test_b.py", PYTEST_MODULE.replace("ARGS", "").replace("BODY", "assert lib.g(2) == 4"))
+        for paths in ("tests/test_a.py tests/test_b.py", "tests"):
+            with self.subTest(paths=paths):
+                if os.path.exists(os.path.join(self.web, "runs.log")):
+                    os.remove(os.path.join(self.web, "runs.log"))
+                self.assert_narrowed(f"cd web && {shlex.quote(sys.executable)} -m pytest -q {paths}")
+
+
 class BatchLine(unittest.TestCase):
     """A batch entry's "line" picks which occurrence of a repeated OLD is changed."""
 
@@ -3977,6 +4254,18 @@ class BatchLine(unittest.TestCase):
         out = r.stdout.splitlines()
         self.assertTrue(out[0].startswith("1/2 CAUGHT m.py:2:"), r.stdout + r.stderr)
         self.assertEqual(out[1], "2/2 NO-COVERAGE m.py:4: 'return 1' -> 'return 2' (no test module executed line 4; not run)")
+
+
+class MutateGitlock(unittest.TestCase):
+    def test_no_lock_is_made_when_git_does_not_name_the_common_dir(self):
+        mutate = _load_mutate()
+        for code, out in ((128, b""), (1, b".git\n"), (0, b"\n")):
+            with self.subTest(code=code, out=out), tempfile.TemporaryDirectory() as top:
+                found = subprocess.CompletedProcess([], code, out, b"")
+                with unittest.mock.patch.object(mutate, "_git", return_value=found):
+                    with self.assertRaisesRegex(RuntimeError, f"git-common-dir failed in .*exit {code}"):
+                        mutate._gitlock(top)
+                self.assertFalse(os.path.exists(os.path.join(top, "mutate-isolate.lock")))
 
 
 if __name__ == "__main__":

@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""mutbox run [--shards N] [--timeout SECS] [--no-node-modules] [--link-env] [--node-modules DIR] BATCH.json [-- CMD...]
+"""mutbox run [--shards N] [--timeout SECS] [--no-node-modules] [--link-env] [--node-modules DIR] [--nested-from TOP] [--no-modules-cache] BATCH.json [-- CMD...]
 mutbox health [--json] [--min-free-gb N] [--timeout SECS]   is every box fit to take a job? (below)
 mutbox worker [--shards N] [--timeout SECS]          (the box's side; not for people)
 mutbox worker-health | worker-smoke                  (the box's side of `health`; they take no argument)
+mutbox worker-commit                                 (the box's side of `mutate-job where`'s version check)
 
 Runs a mutation batch on the mutation box, so the work leaves this machine. The output and the exit
 code are what `mutate --isolate [--shards N] --batch BATCH.json [--timeout SECS] [-- CMD...]` prints and
 returns here: one verdict line per mutation in batch order, the summary, then 0 all caught, 1 a survivor,
 2 nothing ran (a red baseline, an entry that does not apply), 3 a file was not restored, 130 interrupted.
 Exit 2 also means the transport failed, in two ways that are not "nothing ran": "could not reach a free box" (every
-box answered 255 or 75 before its job started, a transport program that cannot be started counting as 255), and "after its job started" (the worker printed its first stdout
+box answered 255 or 75, or refused the job's node_modules (below), before its job started, a transport program that cannot be started counting as 255), and "after its job started" (the worker printed its first stdout
 line, "mutbox: job started", then the connection dropped or the job ended 255 or 75). In the second case the job may
 have run to a verdict and may still hold the box's lock; `run` does not re-run it on another box, and a caller must
 not read that 2 as a clean batch. The "job started" line is read by `run` and never shown.
 
 `run` sends the working tree as it is now (tracked files with their uncommitted edits, untracked files
-that git does not ignore, and node_modules even though git ignores it: the box has no token for the private
-packages, so it cannot install them) plus the batch, as one tar stream on the transport's stdin. This tree is
+that git does not ignore, and node_modules even though git ignores it, the top one and any below it such as
+web/node_modules: the box has no token for the private packages, so it cannot install them) plus the batch, as one tar stream on the transport's stdin. This tree is
 never written to. Paths in the batch are relative to the git top, as `mutate` reads them; run it from there.
 
 `run` contacts no box when $HOME (resolved) is not the account's passwd home: ssh reads its config and keys from the
@@ -51,17 +52,36 @@ MUTBOX_BASELINE_MAX, default 3600 s), and reruns the batch once with --timeout m
 entry's "timeout" in the job's batch.json is raised to that (a larger one of its own is kept), so the file records the
 limit each entry ran under. stderr says "mutbox: the baseline took B s on this box, over ...; rerunning with --timeout N".
 A baseline that is red, cannot start or passes the cap when timed, or that fits the limit after all, is not rerun: exit 9.
+Once a job has started on a box, `run` says which on stderr: "mutbox: ran on NAME" (the ssh alias, or the transport's command
+when it is not plainly `ssh [--] NAME worker`); mutate-job keeps it as the result's "box". A re-check slot prints no such line.
 
 With MUTBOX_JOB_TOKEN (32 hex digits; `mutate` sets it for a remote slot of its serial re-check) `run` sends it with the batch,
 and the worker's mutate ends its output with that value once it has finished the batch. Such a job's baseline is not rerun with a
 longer limit, and its MUTBOX_WORKER is 0. `run --node-modules DIR` sends DIR as node_modules
-in place of the tree's own; DIR must be a directory of that name and not a link.
+in place of the tree's own; DIR must be a directory of that name and not a link. `run --nested-from TOP` looks for the
+nested ones (web/node_modules) in TOP, and sends them from there, in place of this tree's: `mutate` gives both for a
+re-check slot, whose tree is a copy with nothing git ignores in it. TOP must be the top of a git working tree.
+
+A box keeps the node_modules folders it was sent, so a later job sends one only when it changed. A folder that holds
+npm's `node_modules/.package-lock.json` is keyed by the sha256 of its path in the tree, that file and, when there is one,
+`.prisma/client/schema.prisma` in the folder; a folder without the lockfile (yarn, pnpm, hand-made), or one that is a
+link, has no key and is sent whole every time. A box refuses a folder that is not what its key names. `run` first sends the keys
+and no bytes of those folders. A box that lacks one answers 76, naming the keys, before the job starts, and `run` sends
+once more to the same box with those folders ("mutbox: sent node_modules again: PATH"); 76 with no keys, or with keys
+this run did not list, sends every keyed folder. Each is hashed again just before: one that changed is sent whole,
+unkeyed. One that changes while it is being sent is not kept, and the job does not run (exit 2). A second 76, or 73 (the box could not link a kept folder into the job), is the box refusing: the next one is
+tried. The box does not compare a kept copy with yours: after patching a package by hand, or where a suite may have
+rewritten one in place (the job's files are hard links to the kept ones), use `run --no-modules-cache`, which sends
+everything whole. The copies live in MUTBOX_STATE/modules. The cap (MUTBOX_JOBS_MAX_GB) covers the job folders and these
+copies together; the copy used longest ago goes first, before any job folder, and one there is no room to keep is used by
+its job only. A suite runs as the worker user and can write the copies directly. A stream that would write into a linked folder is
+refused (exit 2).
 
 `health` checks every box that `run` could use (MUTBOX_TRANSPORT alone when set, else each of MUTBOX_HOSTS, else the
-default), all of them, and reports three checks for each. It kills nothing and removes no folder but its own smoke job's.
-  disk      the free space on the filesystem that holds the job folders, what the job folders weigh, and their cap. FAIL when
-            less is free than --min-free-gb N (default: the box's own floor, MUTBOX_MIN_FREE_GB there) or the folders weigh
-            more than the cap (MUTBOX_JOBS_MAX_GB there).
+default), all of them, and reports four checks for each. It kills nothing and removes no folder but its own smoke job's.
+  disk      the free space on the filesystem that holds the job folders, what the job folders and the kept node_modules
+            weigh together, and the cap on that. FAIL when less is free than --min-free-gb N (default: the box's own floor,
+            MUTBOX_MIN_FREE_GB there) or they weigh more than the cap (MUTBOX_JOBS_MAX_GB there).
   stale     processes of the worker user whose working directory or executable lies in a job folder whose job is over: the
             folder is gone, or has no `.running` file, or no job is running on the box at all (nothing holds its lock, so
             a `.running` file was left by a killed worker). FAIL when there is one; the line gives how many and the age of
@@ -71,6 +91,12 @@ default), all of them, and reports three checks for each. It kills nothing and r
   liveness  the box runs its own built-in smoke job (a two-line source file, a test and one mutant the test catches) as it
             runs any job: unpacked tree, throwaway repo, `mutate`. The verdict must come back CAUGHT within --timeout SECS (default 120, a whole number up to 99999). FAIL says which it was:
             the box did not answer, answered with an error, or returned the wrong verdict.
+  node      once that job has passed, the same request runs a second built-in one: a package folder (web/) with a dependency
+            under web/node_modules, a `node --test` test that needs it, and one mutant. FAIL when the box has no node on the
+            job's PATH, the fixture cannot be built, its baseline is red or the verdict is not CAUGHT. "not-run" when the
+            worker is older than this job (its answer has no such line: run its install-worker.sh again) or the liveness
+            check did not pass. The Node job has --timeout SECS of its own, counted from the first job's verdict; past
+            that it is "no-answer" and liveness keeps its answer.
 Two fixed requests reach a box, each the transport with its last word `worker` replaced: `worker-health`, read-only, gives
 the figures for the first two checks; `worker-smoke` runs the smoke job. Nothing else is sent: no flag, no number, no
 stream, so the tree and the test command of the smoke job are the box's, never a caller's. A transport that does not end
@@ -80,14 +106,16 @@ it), runs under the box's own limit of 120 s, and removes its own folder when it
 gives up on it.
 At most 64 KB of a report and of a smoke answer are read; a box that sends more is cut off (its transport killed).
 One line per check under each box's name, or with --json one line:
-{"ok", "exit", "hosts": [{"host", "ok", "disk": {...}, "stale": {...}, "liveness": {...}}]}, each check with "ok", "status"
+{"ok", "exit", "hosts": [{"host", "ok", "disk": {...}, "stale": {...}, "liveness": {...}, "node": {...}}]}, each check with "ok", "status"
 ("ok", "fail", "no-answer", "error", "wrong-verdict", "busy", "not-run"), its figures and a "detail" sentence.
-Exit 0 every check on every box passed. 1 a check failed (a box that cannot be reached fails its own checks, and the others
+Exit 0 every check on every box passed. 1 a check failed (a box that cannot be reached fails its own checks, its node check is not run, and the others
 are still checked). 2 nothing failed but a check could not be made ("not-run": a report that cannot be read or was cut
 off, no process table, such a transport), or `health` itself could not run (a bad flag, a setting that does not parse, a
 HOME that is not the account's: then no box is contacted). 75 nothing failed and every check that could be made passed, but
-a box was busy with a job, so it got no smoke job (liveness "busy"); its disk and stale checks were still made."""
+a box was busy with a job, so it got no smoke job (liveness and node "busy"); its disk and stale checks were still made."""
+import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import math
@@ -107,6 +135,18 @@ import uuid
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REQUEST = ".mutbox-request.json"
+END = ".mutbox-end"       # the last member of a stream that carries keyed folders: without it, nothing is kept
+LOCKFILE = ".package-lock.json"      # npm's list of what is installed, inside node_modules
+SCHEMA = os.path.join(".prisma", "client", "schema.prisma")      # `prisma generate` rewrites it and leaves LOCKFILE alone
+KEY = re.compile(r"[0-9a-f]{64}")
+CACHE = "modules"         # under MUTBOX_STATE: the kept folders, one per key. It may be a mount of its own, so these are
+STAGING = ".tmp"          # inside it: where a stream's folders are unpacked, one folder per process,
+TRASH = ".trash"          # where an evicted one is moved before it is deleted, and
+SIZES = ".sizes"          # each kept folder's size, so that no job start or health check walks the copies
+OWN = (STAGING, TRASH, SIZES)      # not kept folders
+LACKS = "mutbox: node_modules not on this box:"      # the worker's line with the keys it wants, and its exit:
+MISSING = 76
+REFUSED = 73              # the worker could not link a kept folder into the job: the caller tries its next box
 KEEP_S = 24 * 3600
 GB = 1024 ** 3
 JOBS_SHARE = 0.5          # the default cap on the jobs folder: this share of the filesystem
@@ -124,11 +164,13 @@ TOKEN = re.compile(r"[0-9a-f]{32}")      # MUTBOX_JOB_TOKEN, a `mutate --shards`
 USAGE = (__doc__ or "").split("\n\n")[0]
 HEALTH = "worker-health"      # the word the box's forced command takes for the report; nothing follows it
 SMOKE_WORD = "worker-smoke"   # and the one for the smoke job; nothing follows it either
+COMMIT = "worker-commit"      # and the one for the commit the box was installed from
+COMMIT_LIMIT_S = 10           # how long a box has to tell it: `where` is asked by a scheduler
 SMOKE_LIMIT_S = 120       # the box's own limit on a smoke job's commands: the caller sends it no number
 REPORT_MAX = 64 * 1024    # the most of a box's report that `health` reads, and
 ANSWER_MAX = 64 * 1024    # of its answer to the smoke job; a box that sends more is cut off
 COUNT_MAX = 2 ** 63       # no size or count in a report is larger
-CHECKS = ("disk", "stale", "liveness")
+CHECKS = ("disk", "stale", "liveness", "node")
 HEALTH_LIMIT_S = 120      # `health --timeout`: how long a box has for the report, and then for the smoke job
 # The smoke job, which a box builds from these and never takes from a caller: a source file of two lines, a test that needs
 # the second, and the one mutant that test catches.
@@ -136,6 +178,16 @@ SMOKE = {"smoke.py": "def add(a, b):\n    return a + b\n",
          "test_smoke.py": ("import unittest\n\nimport smoke\n\n\nclass Smoke(unittest.TestCase):\n"
                            "    def test_add(self):\n        self.assertEqual(smoke.add(2, 3), 5)\n")}
 SMOKE_BATCH = [{"file": "smoke.py", "old": "a + b", "new": "a - b", "cmd": "python3 -B -m unittest -q test_smoke"}]
+# The Node smoke job, run after the first one passed: a package folder as a fleet app has it (web/, with a dependency under
+# web/node_modules that git does not hold), a test that needs both, and one mutant it catches. The box says how it went in
+# one line of its own, NODE_LINE and a status; an older mutbox on the caller's side does not read it.
+NODE_SMOKE = {"web/sum.js": 'const { same } = require("dep");\n\nmodule.exports = function sum(a, b) {\n  return same(a + b);\n};\n',
+              "web/sum.test.js": ('const test = require("node:test");\nconst assert = require("node:assert");\n'
+                                  'const sum = require("./sum");\n\ntest("sum", () => {\n  assert.strictEqual(sum(2, 3), 5);\n});\n'),
+              "web/node_modules/dep/package.json": '{"name": "dep", "version": "1.0.0", "main": "index.js"}\n',
+              "web/node_modules/dep/index.js": "exports.same = (n) => n;\n"}
+NODE_BATCH = [{"file": "web/sum.js", "old": "a + b", "new": "a - b", "cmd": "cd web && node --test sum.test.js"}]
+NODE_LINE = "node-smoke: "
 FAILED = ("fail", "no-answer", "error", "wrong-verdict")      # exit 1; "not-run" is exit 2 and "busy" is exit 75
 
 
@@ -144,7 +196,12 @@ class Stop(Exception):
 
 
 class Late(Exception):
-    """The transport was still running when its time limit ended; it has been stopped (SIGTERM, then killed)."""
+    """The transport was still running when its time limit ended; it has been stopped (SIGTERM, then killed). `out` is what
+    it had written to stdout by then."""
+
+    def __init__(self, out=b""):
+        super().__init__()
+        self.out = out
 
 
 class Flood(Exception):
@@ -179,11 +236,11 @@ def split_flags(argv):
         if a == "--":
             cmd = argv[i + 1:]
             break
-        if a in ("--shards", "--timeout", "--node-modules"):
+        if a in ("--shards", "--timeout", "--node-modules", "--nested-from"):
             if i + 1 >= len(argv):
                 raise ValueError(f"{a} wants a value")
             flags[a], i = argv[i + 1], i + 1
-        elif a in ("--no-node-modules", "--link-env"):
+        elif a in ("--no-node-modules", "--link-env", "--no-modules-cache"):
             flags[a] = True
         elif a.startswith("--"):
             raise ValueError(f"unknown flag {a}")
@@ -211,6 +268,30 @@ def tree_files(top, link_env):
     return [f for f in ls("-co") if f not in left]
 
 
+def nested_modules(top):
+    """The node_modules folders below the top one that git does not track (ignored or untracked), as paths relative to
+    TOP: web/node_modules of an app whose suite runs as `cd web && npx vitest`. One that is a symbolic link resolving
+    out of the tree is left out (what it points at is not this tree's, and is not sent to a box); a link that stays in
+    the tree (web/node_modules -> ../node_modules) is sent as the link it is."""
+    top_real = os.path.realpath(top).rstrip("/") + "/"
+    found = []
+    for which in (["--others", "--ignored"], ["--others"]):
+        out = subprocess.run(["git", "ls-files", "-z", *which, "--exclude-standard", "--directory"], cwd=top,
+                             capture_output=True, stdin=subprocess.DEVNULL)
+        if out.returncode:
+            raise RuntimeError(os.fsdecode(out.stderr).strip() or "git ls-files failed")
+        for rel in filter(None, out.stdout.split(b"\0")):
+            rel = os.fsdecode(rel).rstrip("/")
+            path = os.path.join(top, rel)
+            if os.path.basename(rel) != "node_modules" or rel == "node_modules" or rel in found:
+                continue
+            if os.path.islink(path) and not (os.path.realpath(path) + "/").startswith(top_real):
+                continue
+            if os.path.isdir(path):
+                found.append(rel)
+    return found
+
+
 def close_quietly(pipe):
     """Close a pipe whose reader may be gone. Left open, its buffered bytes are flushed when it is collected,
     and that flush into a dead transport prints a BrokenPipeError traceback after mutbox's own message."""
@@ -218,6 +299,53 @@ def close_quietly(pipe):
         pipe.close()
     except OSError:
         pass      # close() still closes the file when its flush fails
+
+
+def module_key(rel, folder):
+    """The key FOLDER is kept under at REL in a tree, or None when it cannot be kept: a link, or no hidden lockfile."""
+    if os.path.islink(folder):
+        return None
+    parts = [os.fsencode(rel)]
+    for name in (LOCKFILE, SCHEMA):
+        try:
+            with open(os.path.join(folder, name), "rb") as fh:
+                parts.append(fh.read())
+        except FileNotFoundError:
+            if name == LOCKFILE:
+                return None
+        except OSError:
+            return None
+    return hashlib.sha256(b"\0".join(parts)).hexdigest()
+
+
+def module_folders(top, flags):
+    """The node_modules folders this run sends, each {"path": in the tree, "src": here, "key": or None}."""
+    if "--no-node-modules" in flags:
+        return []
+    # --node-modules DIR: for a caller whose tree is a copy without one; web/node_modules and the like: a suite run from a
+    # subfolder needs its own
+    found = [("node_modules", flags.get("--node-modules", os.path.join(top, "node_modules")))]
+    found += [(rel, os.path.join(flags["nested_from"], rel)) for rel in flags.get("nested", ())]
+    return [{"path": rel, "src": src, "key": None if "--no-modules-cache" in flags else module_key(rel, src)}
+            for rel, src in found if os.path.isdir(src) or rel != "node_modules"]
+
+
+def resend(modules, said):
+    """(MODULES for the second attempt, the keys to send bytes for) after a box answered 76 and wrote SAID. Each keyed
+    folder is hashed again: one that changed since is sent whole, unkeyed."""
+    lines = re.findall(rb"^" + re.escape(LACKS.encode()) + rb"([^\n]*)$", said, re.M)
+    wanted = set(os.fsdecode(lines[-1]).split()) if lines else set()
+    every = not wanted or bool(wanted - {m["key"] for m in modules})
+    again, send_keys = [], set()
+    for m in modules:
+        if m["key"] and module_key(m["path"], m["src"]) != m["key"]:
+            print(f"mutbox: node_modules changed during the run, sent uncached: {m['path']}", file=sys.stderr)
+            m = dict(m, key=None)
+        elif m["key"] and (every or m["key"] in wanted):
+            print(f"mutbox: sent node_modules again: {m['path']}", file=sys.stderr)
+            send_keys.add(m["key"])
+        again.append(m)
+    return again, send_keys
 
 
 def run(argv):
@@ -235,10 +363,16 @@ def run(argv):
     if top.returncode:
         return die("run needs a git working tree here (it ships it); nothing was sent")
     top = top.stdout.strip()
-    modules = flags.get("--node-modules")
-    if modules is not None and not (os.path.basename(os.path.abspath(modules)) == "node_modules" and os.path.isdir(modules)
-                                    and not os.path.islink(os.path.abspath(modules))):
-        return die(f"--node-modules wants a directory named node_modules, not a link to one, got {modules!r}; nothing was sent")
+    modules_dir = flags.get("--node-modules")
+    if modules_dir is not None and not (os.path.basename(os.path.abspath(modules_dir)) == "node_modules"
+                                        and os.path.isdir(modules_dir) and not os.path.islink(os.path.abspath(modules_dir))):
+        return die(f"--node-modules wants a directory named node_modules, not a link to one, got {modules_dir!r}; nothing was sent")
+    nested_from = flags.get("--nested-from", top)
+    if nested_from != top:
+        its = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=nested_from, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL) if os.path.isdir(nested_from) else None
+        if its is None or its.returncode or os.path.realpath(its.stdout.strip()) != os.path.realpath(nested_from):
+            return die(f"--nested-from wants the top of a git working tree, got {nested_from!r}; nothing was sent")
     try:
         with open(pos[0]) as fh:
             batch = json.load(fh)
@@ -246,6 +380,10 @@ def run(argv):
         return die(f"cannot read {pos[0]}: {e}")
     try:
         files = tree_files(top, "--link-env" in flags)
+        # --nested-from TOP: the caller's tree is a copy with nothing git ignores in it (mutate's re-check slots), so the
+        # nested ones are looked for, and sent from, TOP
+        flags["nested_from"] = nested_from
+        flags["nested"] = [] if "--no-node-modules" in flags else nested_modules(flags["nested_from"])
     except RuntimeError as e:
         return die(str(e))
     if token:
@@ -259,18 +397,27 @@ def run(argv):
     if refused:
         return die(f"could not reach a free box: {refused}")
     for i, transport in enumerate(boxes):
+        name = box_name(transport)
         transport += [a for k in ("--shards", "--timeout") if k in flags for a in (k, flags[k])]
         shown = " ".join(transport)
+        modules = module_folders(top, flags)
+        keyed = any(m["key"] for m in modules)
         try:
-            rc, started = send(transport, top, files, batch, cmd, flags)
+            rc, started, said = send(transport, top, files, batch, cmd, flags, modules)
+            if keyed and rc == MISSING and not started:
+                again, send_keys = resend(modules, said)
+                rc, started, said = send(transport, top, files, batch, cmd, flags, again, send_keys)
         except Stop as stop:
             return stop.args[0]
+        if started and "token" not in flags:      # for the caller's record (mutate-job's "box"); a re-check slot's stderr is mutate's to read
+            print(f"mutbox: ran on {name}", file=sys.stderr)
         if started and rc in (255, BUSY):
             # The job began on that box: a lost connection (or a job that itself ends 75) is not "never ran".
             return die(f"`{shown}` ended with {rc} after its job started; not re-running it on another box")
-        if rc not in (255, BUSY):
+        refused_it = keyed and not started and rc in (MISSING, REFUSED)
+        if rc not in (255, BUSY) and not refused_it:
             return rc
-        why = "unreachable" if rc == 255 else "busy"
+        why = "refused the job" if refused_it else "unreachable" if rc == 255 else "busy"
         failed.append((shown, why))
         print(f"mutbox: `{shown}` {why}" + ("; trying the next box" if i + 1 < len(boxes) else ""), file=sys.stderr)
     return die("could not reach a free box: " + "; ".join(f"`{h}` {why}" for h, why in failed))
@@ -297,12 +444,16 @@ def command(name, text):
     return words
 
 
-def send(transport, top, files, batch, cmd, flags):
-    """One attempt on one transport: the exit code it ends with (255 unreachable, BUSY, or what the job returned) and whether the job had started."""
+def send(transport, top, files, batch, cmd, flags, modules, send_keys=()):
+    """One attempt on one transport: the exit code it ends with (255 unreachable, BUSY, or what the job returned), whether
+    the job had started, and the end of what it wrote to stderr (kept only when the stream lists keys: it names those a
+    box lacks). Of the keyed folders in MODULES only those in SEND_KEYS are sent; the unkeyed ones always are."""
+    listed = [{"path": m["path"], "key": m["key"], "send": m["key"] in send_keys} for m in modules if m["key"]]
     try:
-        proc = subprocess.Popen(transport, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        proc = subprocess.Popen(transport, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE if listed else None)
     except OSError:
-        return 255, False      # the program cannot be started (missing ssh, a typo in MUTBOX_HOSTS): as unreachable as a dead box
+        return 255, False, b""      # the program cannot be started (missing ssh, a typo in MUTBOX_HOSTS): as unreachable as a dead box
     started = []
 
     def relay():
@@ -316,23 +467,45 @@ def send(transport, top, files, batch, cmd, flags):
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
 
-    pump = threading.Thread(target=relay, daemon=True)
-    pump.start()
-    request = json.dumps({"batch": batch, "cmd": cmd, **({"token": flags["token"]} if "token" in flags else {})}).encode()
+    said = bytearray()
+
+    def relay_err():
+        for chunk in iter(lambda: proc.stderr.read1(65536), b""):
+            said.extend(chunk)
+            del said[:-65536]
+            sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.flush()
+
+    pumps = [threading.Thread(target=relay, daemon=True)]
+    if listed:
+        sys.stderr.flush()
+        pumps.append(threading.Thread(target=relay_err, daemon=True))
+    for pump in pumps:
+        pump.start()
+    request = json.dumps({"batch": batch, "cmd": cmd, **({"token": flags["token"]} if "token" in flags else {}),
+                          **({"modules": listed} if listed else {})}).encode()
     try:
         with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
             info = tarfile.TarInfo(REQUEST)
             info.size = len(request)
             tar.addfile(info, io.BytesIO(request))
             for rel in files:
-                if rel.startswith("node_modules/"):
+                if rel.startswith("node_modules/") or any(rel.startswith(d + "/") for d in flags.get("nested", ())):
                     continue      # the whole directory goes below, unless --no-node-modules
                 if os.path.lexists(os.path.join(top, rel)):
                     tar.add(os.path.join(top, rel), arcname=rel, recursive=False)
-            # --node-modules DIR: for a caller whose tree is a copy without one
-            nm = flags["--node-modules"] if "--node-modules" in flags else os.path.join(top, "node_modules")
-            if "--no-node-modules" not in flags and os.path.isdir(nm):
-                tar.add(nm, arcname="node_modules")
+            changed = False
+            for m in modules:
+                if m["key"] and m["key"] not in send_keys:
+                    continue
+                if listed:
+                    tar.inodes.clear()      # no hard link from outside this folder: the box unpacks a kept one apart
+                tar.add(m["src"], arcname=m["path"])
+                if m["key"] and module_key(m["path"], m["src"]) != m["key"]:
+                    changed = True
+                    print(f"mutbox: node_modules changed while it was sent, not kept: {m['path']}", file=sys.stderr)
+            if send_keys and not changed:
+                tar.addfile(tarfile.TarInfo(END))      # without it the box keeps nothing and runs nothing
         proc.stdin.close()
     except BrokenPipeError:
         close_quietly(proc.stdin)      # the transport ended early; its exit code says why
@@ -351,10 +524,11 @@ def send(transport, top, files, batch, cmd, flags):
         proc.terminate()
         proc.wait()
         raise Stop(130)
-    pump.join(5)
+    for pump in pumps:
+        pump.join(5)
     if rc < 0:
         raise Stop(128 - rc)      # the transport died of a signal: the shell's way of saying so
-    return rc, bool(started)
+    return rc, bool(started), bytes(said)
 
 
 def folder_size(path):
@@ -398,8 +572,84 @@ def job_budget(total, finished, env):
     return cap, floor, estimate
 
 
-def make_room(jobs, disk_usage=shutil.disk_usage, env=os.environ):
-    """Drop the oldest job folders until the jobs folder, plus this job's estimate, fits its cap and the disk has the floor
+def folders_in(parent, skip=(), size=None):
+    """[(mtime, path, bytes)] of the folders in PARENT, oldest first, but for the names in SKIP. A link a job left there is
+    removed as a link, and what it points at is neither weighed nor dropped. No PARENT: []."""
+    found = []
+    try:
+        names = os.listdir(parent)
+    except FileNotFoundError:
+        return found
+    for name in names:
+        p = os.path.join(parent, name)
+        try:
+            if os.path.islink(p):
+                os.unlink(p)
+            elif os.path.isdir(p) and name not in skip:
+                found.append((os.path.getmtime(p), p, (size or folder_size)(p)))
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def size_file(entry):
+    return os.path.join(os.path.dirname(entry), SIZES, os.path.basename(entry))
+
+
+def record_size(entry, size):
+    with contextlib.suppress(OSError):      # not recorded: the next reader walks the folder
+        os.makedirs(os.path.dirname(size_file(entry)), mode=0o700, exist_ok=True)
+        with open(size_file(entry), "w") as fh:
+            fh.write(str(size))
+
+
+def kept_size(entry, record=True):
+    """The bytes of the kept folder ENTRY as recorded when it was stored. With no record it is walked, and with RECORD the
+    figure is written down."""
+    try:
+        with open(size_file(entry)) as fh:
+            return int(fh.read())
+    except (OSError, ValueError):
+        size = folder_size(entry)
+        if record:
+            record_size(entry, size)
+        return size
+
+
+def kept_weight(cache):
+    """The bytes of the kept folders in CACHE. It writes and removes nothing: `health` is read-only."""
+    try:
+        names = os.listdir(cache)
+    except OSError:
+        return 0
+    paths = [os.path.join(cache, n) for n in names if n not in OWN]
+    return sum(kept_size(p, record=False) for p in paths if os.path.isdir(p) and not os.path.islink(p))
+
+
+def evict(entry):
+    """Remove one kept folder: moved out of its key first, so a removal cut off partway leaves no key with part of its
+    files, then deleted. True when it is really gone; what is left goes at the next worker start."""
+    trash = os.path.join(os.path.dirname(entry), TRASH)
+    gone = os.path.join(trash, uuid.uuid4().hex)
+    try:
+        os.makedirs(trash, mode=0o700, exist_ok=True)
+        os.rename(entry, gone)
+    except OSError:
+        return False
+    with contextlib.suppress(OSError):
+        os.unlink(size_file(entry))
+    shutil.rmtree(gone, ignore_errors=True)
+    return not os.path.lexists(gone)
+
+
+def drop_folder(path):
+    shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
+
+
+def make_room(jobs, disk_usage=shutil.disk_usage, env=os.environ, hold=()):
+    """Drop the kept node_modules folders used longest ago (but for the keys in HOLD, this job's own), then the oldest job
+    folders, until the jobs folder, plus this job's estimate, fits its cap and the disk has the floor
     plus that estimate free. Returns None, or the sentence that refuses the job when the floor cannot be had even with every
     folder gone.
 
@@ -407,30 +657,122 @@ def make_room(jobs, disk_usage=shutil.disk_usage, env=os.environ):
     group inherits the descriptor) until the job and everything it started has ended, and the worker takes it before this
     runs, so no job can be running now and a marker seen here was left by a worker that was killed. This job's own folder
     does not exist yet; it is made after this returns."""
-    folders = []      # (mtime, name, bytes)
-    for name in os.listdir(jobs):
-        p = os.path.join(jobs, name)
-        try:
-            if os.path.islink(p):
-                os.unlink(p)      # a link a job left: removed as a link, and what it points at is neither weighed nor dropped
-            elif os.path.isdir(p):
-                folders.append((os.path.getmtime(p), name, folder_size(p)))
-        except OSError:
-            continue
-    folders.sort()
+    cache = os.path.join(os.path.dirname(jobs), CACHE)
+    folders = folders_in(jobs)
+    kept = folders_in(cache, OWN, kept_size)
     total, _, free = disk_usage(jobs)
     cap, floor, estimate = job_budget(total, [f[2] for f in folders], env)
-    used = sum(f[2] for f in folders)      # what the jobs folder weighs now
-    while folders and (used + estimate > cap or free < floor + estimate):
-        _, name, size = folders.pop(0)
-        path = os.path.join(jobs, name)
-        shutil.rmtree(path, ignore_errors=True)
-        if not os.path.lexists(path):      # only what is really gone counts as freed
-            used, free = used - size, free + size
+    used = sum(f[2] for f in folders + kept)      # what counts against the cap now
+    drops = [(evict, f) for f in kept if os.path.basename(f[1]) not in hold] + [(drop_folder, f) for f in folders]
+    while drops and (used + estimate > cap or free < floor + estimate):
+        drop, (_, path, size) = drops.pop(0)
+        if drop(path):      # only what is really gone leaves the cap's count
+            used -= size
+            free = disk_usage(jobs)[2]      # read again: files another tree hard-links free nothing
     if free < floor:
-        return (f"refused: only {free / GB:.1f} GB could be free on this box even with every job folder removed, "
+        return (f"refused: only {free / GB:.1f} GB could be free on this box even with every job folder and kept "
+                "node_modules removed, "
                 f"below its floor of {floor / GB:.1f} GB (MUTBOX_MIN_FREE_GB); run this batch elsewhere")
     return None
+
+
+def room_to_keep(jobs, job, size, hold, disk_usage=shutil.disk_usage, env=os.environ):
+    """Is there room for a new kept folder of SIZE bytes, already unpacked? Kept folders used longest ago (not those in
+    HOLD) and then other jobs' folders are dropped to make it; nothing is dropped when that could not be enough."""
+    cache = os.path.join(os.path.dirname(jobs), CACHE)
+    folders = folders_in(jobs, skip={os.path.basename(job)})
+    kept = folders_in(cache, OWN, kept_size)
+    total, _, free = disk_usage(jobs)
+    cap, floor, estimate = job_budget(total, [f[2] for f in folders], env)
+    drops = [(evict, f) for f in kept if os.path.basename(f[1]) not in hold] + [(drop_folder, f) for f in folders]
+    used = size + sum(f[2] for f in folders + kept)      # this job's own folder is what the estimate is for
+    can = sum(f[2] for _, f in drops)
+    if used - can + estimate > cap or free + can < floor + estimate:
+        return False
+    while drops and (used + estimate > cap or free < floor + estimate):
+        drop, (_, path, dropped) = drops.pop(0)
+        if drop(path):
+            used, free = used - dropped, disk_usage(jobs)[2]
+    return used + estimate <= cap and free >= floor + estimate
+
+
+def process_gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def clean_modules(state):
+    """At a worker's start: what an eviction left behind, and the unpack folders of processes that are gone (a store cut
+    off by a killed worker). Another job's, still running, stays."""
+    for name, gone in ((TRASH, lambda n: True),
+                       (STAGING, lambda n: n.split("-")[0].isdigit() and process_gone(int(n.split("-")[0])))):
+        parent = os.path.join(state, CACHE, name)
+        try:
+            names = os.listdir(parent)
+        except OSError:
+            continue
+        for n in filter(gone, names):
+            shutil.rmtree(os.path.join(parent, n), ignore_errors=True)
+
+
+def same_filesystem(a, b):
+    return os.stat(a).st_dev == os.stat(b).st_dev
+
+
+def link_tree(src, dst):
+    """Put the kept folder SRC at DST as hard links, or as a copy where they are on two filesystems: None, or why not."""
+    parent = os.path.dirname(dst)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        how = "-al" if same_filesystem(src, parent) else "-a"
+        r = subprocess.run(["cp", how, "--", src, dst], capture_output=True, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        return e.strerror or str(e)
+    return last_line(r.stderr) if r.returncode else None
+
+
+def keep_copy(unpacked, entry):
+    """Rename the folder UNPACKED to ENTRY. Another job that stored the key first wins, and this one is dropped."""
+    try:
+        os.rename(unpacked, entry)
+    except OSError:
+        if not os.path.isdir(entry):
+            raise
+        shutil.rmtree(unpacked, ignore_errors=True)
+
+
+def listed_modules(request):
+    """The request's keyed folders, checked: ValueError unless each is a node_modules folder inside the tree with a key."""
+    modules = request.get("modules", []) if isinstance(request, dict) else []
+    if not isinstance(modules, list):
+        raise ValueError("modules is not a list")
+    for m in modules:
+        path, key = (m.get("path"), m.get("key")) if isinstance(m, dict) else (None, None)
+        if not (isinstance(path, str) and os.path.basename(path) == "node_modules" and not os.path.isabs(path)
+                and os.path.normpath(path) == path and ".." not in path.split("/")
+                and isinstance(key, str) and KEY.fullmatch(key)):
+            raise ValueError(f"not a node_modules folder and its key: {m!r}"[:200])
+    return modules
+
+
+class Stream:
+    """The caller's tar stream, read as far as the request that opens it."""
+
+    def __init__(self, fileobj):
+        self.tar = tarfile.open(fileobj=fileobj, mode="r|")
+        first = self.tar.next()
+        self.request = json.load(self.tar.extractfile(first)) if first is not None and first.name == REQUEST else None
+        self.modules = listed_modules(self.request)
+
+
+def lacking(keys):
+    sys.stderr.write(f"{LACKS} {' '.join(keys)}\n")
+    return MISSING
 
 
 def clean_old(jobs):
@@ -472,19 +814,31 @@ def worker(argv, smoke=False):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return die("busy: a job is already running on this box", BUSY)
+    stream = None
+    cache = os.path.join(state, CACHE)
     if not smoke:      # a health check's job drops nobody's folder, and its few KB need no room made: `health`'s disk check
         # reports a box under its floor, and a disk too full even for the fixture fails the smoke job itself
         clean_old(jobs)
-        refused = make_room(jobs)
+        clean_modules(state)
+        try:      # the request alone: its keys say what make_room must leave, and what this box lacks
+            stream = Stream(sys.stdin.buffer)
+        except (tarfile.TarError, ValueError, OSError) as e:
+            return die(f"the tree did not arrive whole: {e}")
+        lacks = [m["key"] for m in stream.modules
+                 if not m.get("send") and not os.path.isdir(os.path.join(cache, m["key"]))]
+        if lacks:
+            return lacking(lacks)
+        held = {m["key"] for m in stream.modules}
+        refused = make_room(jobs, hold=held) if held else make_room(jobs)
         if refused:
-            return die(refused)      # before anything is read or unpacked, and before "job started": the caller runs it elsewhere
+            return die(refused)      # before anything is unpacked, and before "job started": the caller runs it elsewhere
     job = os.path.join(jobs, uuid.uuid4().hex[:12])
     made = None
     try:
         os.makedirs(job, mode=0o700)
         made = folder_made(job)      # before anything of the job's runs
         open(os.path.join(job, RUNNING), "w").close()
-        return serve(job, flags, limit, lock, smoke)
+        return serve(job, flags, limit, lock, stream)
     finally:
         # The job's commands ran as this user and could move its folder away and leave a link in its place: what is
         # cleaned up is the folder made above, or nothing.
@@ -526,7 +880,104 @@ def finish(job):
         pass
 
 
-def serve(job, flags, limit, lock, smoke=False):
+def unpack(job, stream, tree, state):
+    """Put the job's tree together in TREE from STREAM and the kept folders: None, or the exit code that ends the job
+    before it starts. The folders this box has are linked first, so one that is gone is said before more is read; those
+    that were sent are unpacked beside the cache, kept under their keys when there is room, and linked."""
+    jobs, cache = os.path.dirname(job), os.path.join(state, CACHE)
+    held = {m["key"] for m in stream.modules}
+    sent = {m["path"]: m["key"] for m in stream.modules if m.get("send")}
+    have = [m for m in stream.modules if not m.get("send")]
+    top = os.path.realpath(tree) + "/"
+
+    def place(path, key):
+        entry, dst = os.path.join(cache, key), os.path.join(tree, path)
+        if not (os.path.realpath(os.path.dirname(dst)) + "/").startswith(top):
+            return die(f"{path} leads out of the tree")
+        if not os.path.isdir(entry):
+            return lacking([key])
+        with contextlib.suppress(OSError):
+            os.utime(entry)      # used now: the last to be evicted
+        failed = link_tree(entry, dst)
+        if failed is None:
+            return None
+        if not os.path.isdir(entry):
+            return lacking([key])
+        return die(f"refused: cannot link {path} into the job on this box: {failed}", REFUSED)
+
+    for m in have:
+        rc = place(m["path"], m["key"])
+        if rc is not None:
+            return rc
+    staging = None
+    try:
+        if sent:
+            for folder in (cache, os.path.join(cache, STAGING), os.path.join(cache, TRASH)):      # made while there is room
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+            staging = os.path.join(cache, STAGING, f"{os.getpid()}-{uuid.uuid4().hex[:8]}")
+            os.mkdir(staging, 0o700)
+        whole = False
+        linked = tuple(os.path.realpath(os.path.join(tree, m["path"])) + "/" for m in have)
+        try:
+            for m in stream.tar:
+                if m.name == END:
+                    whole = True
+                elif m.name != REQUEST:
+                    kept = any(m.name == p or m.name.startswith(p + "/") for p in sent)
+                    into = staging if kept else tree
+                    if m.islnk():
+                        # a symbolic link copied elsewhere by a hard link can name a kept file
+                        target = os.path.join(into, tarfile.data_filter(m, into).linkname)
+                        if os.path.islink(target) or not os.path.exists(target):
+                            return die(f"refused: {m.name} is a hard link to something that is not a file on disk")
+                    # a kept folder's files are the job's by hard link: writing to one here rewrites it for later jobs
+                    if not kept and not m.issym():      # a link only makes a name; a write through it is checked here
+                        as_written = tarfile.data_filter(m, tree)      # the names extraction uses: a leading / goes
+                        names = [as_written.name] + ([as_written.linkname] if m.islnk() else [])
+                        if any((os.path.realpath(os.path.join(tree, n)) + "/").startswith(linked) for n in names):
+                            return die(f"refused: {m.name} reaches into a kept node_modules folder")
+                    if m.islnk():       # made here: when link() fails, tarfile copies an earlier member instead
+                        name = os.path.join(into, tarfile.data_filter(m, into).name)
+                        os.makedirs(os.path.dirname(name), exist_ok=True)
+                        if os.path.lexists(name):
+                            os.unlink(name)
+                        os.link(target, name)
+                    else:
+                        stream.tar.extract(m, into, filter="data")
+        except (tarfile.TarError, ValueError, OSError) as e:
+            return die(f"the tree did not arrive whole: {e}")
+        if sent and not whole:      # a stream cut between two members reads as if it ended there
+            return die("the tree did not arrive whole: the stream ended before its end mark")
+        for path, key in sent.items():
+            unpacked, entry = os.path.join(staging, path), os.path.join(cache, key)
+            if not os.path.isdir(unpacked):
+                return die(f"the tree did not arrive whole: {path} is not in it")
+            if module_key(path, unpacked) != key:      # a key is never given to other bytes than the ones it names
+                return die(f"refused: {path} is not the folder its key names")
+            stored = os.path.isdir(entry)
+            size = 0 if stored else folder_size(unpacked)
+            if stored or room_to_keep(jobs, job, size, held):
+                keep_copy(unpacked, entry)
+                if not stored:
+                    record_size(entry, size)
+                rc = place(path, key)
+                if rc is not None:
+                    return rc
+            else:
+                sys.stderr.write(f"mutbox: node_modules not cached, no room: {path}\n")
+                os.makedirs(os.path.dirname(os.path.join(tree, path)), exist_ok=True)
+                shutil.move(unpacked, os.path.join(tree, path))
+    except OSError as e:      # a full disk, most likely: exit 2, never the 1 that says a mutant survived
+        return die(f"cannot put node_modules into the job on this box: {e}")
+    finally:
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+    return None
+
+
+def serve(job, flags, limit, lock, stream=None):
+    """Run the job in the folder JOB: the caller's, from STREAM, or with none the box's own smoke job."""
+    smoke = stream is None
     tree, tmp = os.path.join(job, "tree"), os.path.join(job, "tmp")
     os.makedirs(tree)
     os.makedirs(tmp)
@@ -537,15 +988,10 @@ def serve(job, flags, limit, lock, smoke=False):
                 fh.write(text)
         request = {"batch": SMOKE_BATCH, "cmd": None}
     else:
-        try:
-            with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
-                for m in tar:
-                    if m.name == REQUEST:
-                        request = json.load(tar.extractfile(m))
-                    else:
-                        tar.extract(m, tree, filter="data")
-        except (tarfile.TarError, ValueError, OSError) as e:
-            return die(f"the tree did not arrive whole: {e}")
+        rc = unpack(job, stream, tree, os.path.dirname(os.path.dirname(job)))
+        if rc is not None:
+            return rc
+        request = stream.request
         if request is None:
             return die("no request in the stream")
     token = request.get("token")
@@ -562,16 +1008,9 @@ def serve(job, flags, limit, lock, smoke=False):
     # command), so `--shards N` is not lowered by whatever load the box happens to carry.
     if os.environ.get("MUTATE_FREE_CORES"):
         env["MUTATE_FREE_CORES"] = os.environ["MUTATE_FREE_CORES"]
-    # node_modules stays out of the commit, so mutate links it from the job's tree instead of checking out a copy per shard.
-    ident = ["-c", "user.name=mutbox", "-c", "user.email=mutbox@localhost"]
-    for step, args in (("init", ["init", "-q"]), ("add", ["add", "-A", "."]),
-                       ("commit", [*ident, "commit", "-q", "--no-verify", "-m", "tree"])):
-        r = subprocess.run(["git", *args], cwd=tree, env=env, capture_output=True, stdin=subprocess.DEVNULL)
-        if step == "init" and not r.returncode:
-            with open(os.path.join(tree, ".git", "info", "exclude"), "a") as fh:
-                fh.write("node_modules/\n")
-        if r.returncode:
-            return die(f"git {step} failed on the box: {os.fsdecode(r.stderr).strip()[:200]}")
+    failed = throwaway_repo(tree, env)
+    if failed:
+        return die(failed)
     os.set_inheritable(lock, True)
     sys.stdout.buffer.write(STARTED)
     sys.stdout.buffer.flush()
@@ -582,7 +1021,15 @@ def serve(job, flags, limit, lock, smoke=False):
         env = {**env, "MUTATE_SHARD_ROLE": "recheck:" + token, "MUTBOX_WORKER": "0"}
         return run_mutate(tree, env, spec, flags, limit, request.get("cmd"), lock)
     rc = run_mutate(tree, env, spec, flags, limit, request.get("cmd"), lock)
-    if rc != BASELINE_TIMEOUT or smoke:      # a smoke job too slow for the box's own limit is an answer, not a reason for a longer one
+    if smoke:      # a smoke job too slow for the box's own limit is an answer, not a reason for a longer one
+        if rc == 0:      # the exit code stays the first job's: the Node job's answer is its own line
+            answer = node_smoke(job, env, limit, lock)
+            if answer is None:      # stopped by a signal: no answer, as when the first job is stopped
+                return 130
+            sys.stdout.write(NODE_LINE + answer + "\n")
+            sys.stdout.flush()
+        return rc
+    if rc != BASELINE_TIMEOUT:
         return rc
     # The caller sized the limit from its own baseline; this box may be slower. Time the baseline here, once, and
     # rerun with a limit sized from it. The job's batch.json carries the limit each entry ran under.
@@ -601,6 +1048,57 @@ def serve(job, flags, limit, lock, smoke=False):
     sys.stderr.write(f"mutbox: the baseline took {took:.2f} s on this box, over {shown}; rerunning with --timeout {new} "
                      f"(max of the limit and ceil(2.5 x {took:.2f}))\n")
     return run_mutate(tree, env, spec, flags, new, request.get("cmd"), lock)
+
+
+def throwaway_repo(tree, env):
+    """Make TREE a git repository of one commit, as mutate needs it: None, or the sentence that says which step failed.
+    node_modules stays out of the commit, so mutate links it from the job's tree instead of checking out a copy per shard."""
+    ident = ["-c", "user.name=mutbox", "-c", "user.email=mutbox@localhost"]
+    for step, args in (("init", ["init", "-q"]), ("add", ["add", "-A", "."]),
+                       ("commit", [*ident, "commit", "-q", "--no-verify", "-m", "tree"])):
+        r = subprocess.run(["git", *args], cwd=tree, env=env, capture_output=True, stdin=subprocess.DEVNULL)
+        if step == "init" and not r.returncode:
+            with open(os.path.join(tree, ".git", "info", "exclude"), "a") as fh:
+                fh.write("node_modules/\n")
+        if r.returncode:
+            return f"git {step} failed on the box: {os.fsdecode(r.stderr).strip()[:200]}"
+    return None
+
+
+def node_smoke(job, env, limit, lock):
+    """The Node smoke job, in a folder of its own under JOB: what the box says after NODE_LINE. "ok" when the mutant is
+    CAUGHT; "fail: node not found" with no node on the job's PATH; "fail: fixture not built" when its files or repository
+    cannot be written; "wrong-verdict: V" for another verdict; "fail: " and the last line mutate wrote for anything else
+    (a red baseline: Node runs but cannot load the fixture). None when a signal stopped it."""
+    if not shutil.which("node", path=env["PATH"]):
+        return "fail: node not found"
+    tree, spec = os.path.join(job, "node-tree"), os.path.join(job, "node-batch.json")
+    try:
+        for name, text in NODE_SMOKE.items():
+            os.makedirs(os.path.dirname(os.path.join(tree, name)), exist_ok=True)
+            with open(os.path.join(tree, name), "w") as fh:
+                fh.write(text)
+        with open(spec, "w") as fh:
+            json.dump(NODE_BATCH, fh)
+        if throwaway_repo(tree, env):
+            return "fail: fixture not built"
+    except OSError:
+        return "fail: fixture not built"
+    try:
+        with open(os.path.join(job, "node-out"), "w+b") as out:
+            rc = run_mutate(tree, env, spec, {}, limit, None, lock, out=out)
+            out.seek(max(0, out.seek(0, os.SEEK_END) - ANSWER_MAX))      # the end of it: the verdict and mutate's last line
+            said = out.read()
+    except OSError as e:
+        return f"fail: mutate could not be run: {e.strerror or e}"
+    if rc == 130:
+        return None
+    verdict = mutant_verdict(said)
+    if verdict == "CAUGHT" and rc == 0:
+        return "ok"
+    if verdict and verdict != "CAUGHT":
+        return f"wrong-verdict: {verdict}"
+    return f"fail: exit {rc}: {last_line(said)}"
 
 
 def rerun_timeout(limit, baseline_s):
@@ -654,8 +1152,9 @@ def time_baseline(tree, env, batch, cmd, lock):
     return slowest
 
 
-def run_mutate(tree, env, spec, flags, limit, cmd, lock):
-    """`mutate --isolate [--shards N] [--timeout LIMIT] --batch SPEC [-- CMD]` in the job's tree: its exit code."""
+def run_mutate(tree, env, spec, flags, limit, cmd, lock, out=None):
+    """`mutate --isolate [--shards N] [--timeout LIMIT] --batch SPEC [-- CMD]` in the job's tree: its exit code. What it
+    writes goes to this process's stdout and stderr, or all of it to the file OUT."""
     argv2 = [sys.executable, "-I", os.path.join(HERE, "mutate"), "--isolate"]      # -I: no .pth a suite left in the user site
     if "--shards" in flags:
         argv2 += ["--shards", flags["--shards"]]
@@ -666,7 +1165,8 @@ def run_mutate(tree, env, spec, flags, limit, cmd, lock):
         argv2 += ["--", *cmd]
     # Its own process group, killed when mutate returns: a suite's leftover servers must not outlive the job.
     # The job's group keeps the lock fd, so a worker killed by a dropped connection leaves the box busy until the job ends.
-    p = subprocess.Popen(argv2, cwd=tree, env=env, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,))
+    p = subprocess.Popen(argv2, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
+                         pass_fds=(lock,))
     try:
         rc = p.wait()
         return 128 - rc if rc < 0 else rc
@@ -773,7 +1273,8 @@ def worker_health(argv, env=os.environ, disk_usage=shutil.disk_usage, proc="/pro
     except OSError as e:
         return die(f"cannot read the disk at {at}: {e.strerror or e}")
     cap, floor, _ = job_budget(total, [], env)
-    report = {"disk": {"free_bytes": free, "jobs_bytes": folder_size(jobs), "cap_bytes": cap, "floor_bytes": floor},
+    weighed = folder_size(jobs) + kept_weight(os.path.join(state, CACHE))      # the kept node_modules count in the cap
+    report = {"disk": {"free_bytes": free, "jobs_bytes": weighed, "cap_bytes": cap, "floor_bytes": floor},
               "stale": stale_processes(jobs, os.path.join(state, "lock"), proc=proc)}
     (out or sys.stdout).write(json.dumps(report) + "\n")
     return 0
@@ -837,6 +1338,56 @@ def box_name(transport):
     return " ".join(transport)
 
 
+def worker_commit(argv):
+    """The box's side of commit_note(): the commit install-worker.sh wrote beside this file, or nothing."""
+    if argv:
+        return die(f"{COMMIT} takes no argument")
+    try:
+        with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "commit"), encoding="ascii") as fh:
+            sha = fh.read(64).strip()
+    except (OSError, ValueError):
+        return 0
+    if re.fullmatch(r"[0-9a-f]{40}", sha):
+        print(sha)
+    return 0
+
+
+def commit_note(transport, pin, limit=COMMIT_LIMIT_S):
+    """What `mutate-job where` says about the box behind TRANSPORT when it is not known to be on the commit PIN, else "".
+    It only reports: the box is used all the same."""
+    unknown = "its bugbait commit is not known: "
+    try:
+        rc, out, err = ask(transport[:-1] + [COMMIT], limit, 1024)
+    except OSError as e:
+        return unknown + f"{transport[0]} cannot be started ({e.strerror or e})"
+    except Late:
+        return unknown + f"no answer within {limit} s"
+    except Flood:
+        return unknown + "its answer is not a commit"
+    if rc == 126:      # mutbox-ssh from before this question
+        return f"its bugbait is older than this caller's {pin[:12]}: it refuses `{COMMIT}`"
+    if rc:
+        return unknown + f"exit {128 - rc if rc < 0 else rc}: {last_line(err)}"
+    sha = out.decode("ascii", "replace").strip()
+    if not sha:
+        return "it records no commit of its bugbait: run its install-worker.sh again from a checkout, or with BUGBAIT_COMMIT=SHA"
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return unknown + "its answer is not a commit"
+    return "" if sha == pin else f"it runs bugbait {sha[:12]}, this caller {pin[:12]}"
+
+
+def mutant_verdict(out):
+    """The verdict `mutate` printed for a batch of one mutant (CAUGHT, SURVIVED, ...), or None when OUT holds none."""
+    m = re.search(rb"^1/1 ([A-Z-]+)\b[^\n]*\n", out, re.M)      # a whole line: one cut off at a kill is no verdict
+    return m.group(1).decode() if m else None
+
+
+def node_line(out):
+    """What the box wrote after `node-smoke: ` about its Node smoke job, or None when OUT has no such line."""
+    m = re.search(rb"^" + re.escape(NODE_LINE.encode()) + rb"([^\n]*)\n", out, re.M)      # a whole line, as for the verdict
+    return m.group(1) if m else None
+
+
 def last_line(data):
     """The last line with anything on it of what a transport wrote to stderr, shortened, and with every character that is
     not printable replaced by `?`: the box's own words, which must not drive the terminal they are shown on."""
@@ -853,9 +1404,11 @@ def keep_tail(pipe, tail, keep=4096):
         del tail[:-keep]
 
 
-def ask(argv, limit, cap):
+def ask(argv, limit, cap, watch=None):
     """Run ARGV with no input: (exit code, stdout, the tail of stderr). Late when it is still running after LIMIT seconds,
-    Flood when it writes more than CAP bytes to stdout; it is killed in both cases. OSError when it cannot be started."""
+    Flood when it writes more than CAP bytes to stdout; it is killed in both cases. OSError when it cannot be started.
+    A WATCH is shown the output so far as it arrives (`saw`), and at LIMIT may give a later deadline (`until`: a monotonic
+    time, or None to give up now)."""
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out, tail, flooded = bytearray(), bytearray(), []
 
@@ -866,12 +1419,20 @@ def ask(argv, limit, cap):
                 proc.kill()
                 return
             out.extend(chunk)
+            if watch:
+                watch.saw(bytes(out))
     readers = [threading.Thread(target=read_out, daemon=True),
                threading.Thread(target=keep_tail, args=(proc.stderr, tail), daemon=True)]
     for t in readers:
         t.start()
     try:
-        rc = proc.wait(limit)
+        try:
+            rc = proc.wait(limit)
+        except subprocess.TimeoutExpired:
+            deadline = watch.until(bytes(out)) if watch else None
+            if deadline is None:
+                raise
+            rc = proc.wait(max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.terminate()      # a worker started on this machine gets to remove its smoke folder; an ssh client just ends
         try:
@@ -879,16 +1440,35 @@ def ask(argv, limit, cap):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        raise Late() from None
+        raise Late(bytes(out)) from None
     finally:
         if proc.poll() is None:      # Ctrl-C
             proc.kill()
             proc.wait()
-        for t in readers:
+        for t, pipe in zip(readers, (proc.stdout, proc.stderr)):
             t.join(5)
+            if not t.is_alive():      # a process the transport left behind still holds it: closing would wait for that one
+                pipe.close()
     if flooded:
         raise Flood()
     return rc, bytes(out), bytes(tail)
+
+
+class SmokeWait:
+    """What `smoke` watches for in its `worker-smoke` answer: when the first job's verdict line arrived (`at`, monotonic),
+    which is what liveness times. A box that has written a passing one by LIMIT gets until LIMIT seconds after it: the
+    second smoke job, which runs only after a pass, has a limit of its own."""
+
+    def __init__(self, limit):
+        self.limit, self.at = limit, None
+
+    def saw(self, out):
+        if self.at is None and mutant_verdict(out):
+            self.at = time.monotonic()
+
+    def until(self, out):
+        self.saw(out)      # a line that landed at the limit may be in OUT before the reader has shown it here
+        return self.at + self.limit if mutant_verdict(out) == "CAUGHT" else None
 
 
 def read_report(text):
@@ -945,9 +1525,9 @@ def disk_check(rep, status, why, min_free):
     need = d["floor_bytes"] if min_free is None else min_free
     low, over = d["free_bytes"] < need, d["jobs_bytes"] > d["cap_bytes"]
     detail = (f"{d['free_bytes'] / GB:.1f} GB free (at least {need / GB:.1f} GB), "
-              f"job folders {d['jobs_bytes'] / GB:.1f} GB of a {d['cap_bytes'] / GB:.1f} GB cap")
+              f"job folders and kept node_modules {d['jobs_bytes'] / GB:.1f} GB of a {d['cap_bytes'] / GB:.1f} GB cap")
     if low or over:
-        detail += ": " + " and ".join(w for w, on in (("too little free", low), ("job folders over the cap", over)) if on)
+        detail += ": " + " and ".join(w for w, on in (("too little free", low), ("over the cap", over)) if on)
     return {"ok": not (low or over), "status": "fail" if low or over else "ok", "free_bytes": d["free_bytes"],
             "min_free_bytes": need, "jobs_bytes": d["jobs_bytes"], "cap_bytes": d["cap_bytes"], "detail": detail}
 
@@ -983,20 +1563,66 @@ def liveness(status, detail, verdict=None, seconds=None):
     return {"ok": status == "ok", "status": status, "verdict": verdict, "seconds": seconds, "detail": detail}
 
 
+def node_check(status, detail):
+    return {"ok": status == "ok", "status": status, "detail": detail}
+
+
+def node_of(live, out):
+    """The node check, from the liveness check LIVE of the same `worker-smoke` call and what the box wrote (OUT). The box
+    runs its Node smoke job only after the first one passed, and says how it went in one line."""
+    if live["status"] == "busy":
+        return node_check("busy", live["detail"])
+    if not live["ok"]:
+        return node_check("not-run", "not run: " + ("the box did not answer" if live["status"] == "no-answer" else
+                                                    "the liveness check did not pass"))
+    line = node_line(out)
+    if line is None:
+        return node_check("not-run", "not run: the worker has no Node smoke job (it is older than this mutbox)")
+    status, _, detail = last_line(line).partition(": ")
+    if status == "ok":
+        return node_check("ok", "Node smoke mutant CAUGHT")
+    if status == "wrong-verdict":
+        return node_check(status, f"wrong verdict: {detail} where the Node smoke mutant must be CAUGHT")
+    if status == "fail":
+        return node_check(status, detail or "failed")
+    return node_check("not-run", "could not check: its Node answer is not one this mutbox can read")
+
+
 def smoke(transport, limit):
-    """Ask one box to run its own smoke job (`worker-smoke`: the word and nothing else is sent) and read the verdict."""
+    """Ask one box to run its own smoke jobs (`worker-smoke`: the word and nothing else is sent) and read the two answers:
+    the liveness check and the node check."""
     if transport[-1] != "worker":
-        return liveness("not-run", f"could not check: the transport does not end in `worker`, so it cannot be asked for `{SMOKE_WORD}`")
-    t0 = time.monotonic()
+        why = f"could not check: the transport does not end in `worker`, so it cannot be asked for `{SMOKE_WORD}`"
+        return liveness("not-run", why), node_check("not-run", why)
+    t0, wait = time.monotonic(), SmokeWait(limit)
+
+    def first_job_s():
+        return round((time.monotonic() if wait.at is None else wait.at) - t0, 1)
     try:
-        rc, out, said = ask(transport[:-1] + [SMOKE_WORD], limit, ANSWER_MAX)
+        rc, out, said = ask(transport[:-1] + [SMOKE_WORD], limit, ANSWER_MAX, wait)
+        live = smoke_verdict(rc, out, said, first_job_s())
     except OSError as e:
-        return liveness("no-answer", f"did not answer: {transport[0]} cannot be started ({e.strerror or e})")
-    except Late:
-        return liveness("no-answer", f"did not answer: no verdict within {limit} s")
+        live, out = liveness("no-answer", f"did not answer: {transport[0]} cannot be started ({e.strerror or e})"), b""
+    except Late as late:
+        verdict = mutant_verdict(late.out)
+        if not verdict:
+            live, out = liveness("no-answer", f"did not answer: no verdict within {limit} s"), b""
+        else:      # the box did not end, but what it wrote before that is its answer
+            live, out = smoke_verdict(0 if verdict == "CAUGHT" else 1, late.out, b"", first_job_s()), late.out
+            if live["ok"] and node_line(out) is None:      # the box runs the Node job only after a pass
+                return live, node_check("no-answer", f"did not answer: no Node verdict within {limit} s of the first job's")
+            if live["ok"]:      # both answers and no end: a worker that hangs after a job is not a healthy one
+                node = node_of(live, out)
+                return live, node_check("fail" if node["ok"] else node["status"],
+                                        f"{node['detail']}; the box then did not end within {limit} s")
     except Flood:
-        return liveness("not-run", f"could not check: its answer went past {ANSWER_MAX // 1024} KB and was cut off")
-    took = round(time.monotonic() - t0, 1)
+        why = f"could not check: its answer went past {ANSWER_MAX // 1024} KB and was cut off"
+        return liveness("not-run", why), node_check("not-run", why)
+    return live, node_of(live, out)
+
+
+def smoke_verdict(rc, out, said, took):
+    """The liveness check, from how the `worker-smoke` call ended and what it wrote."""
     started = out.startswith(STARTED)
     if not started and rc == 255:
         return liveness("no-answer", f"did not answer: {last_line(said)}")
@@ -1004,8 +1630,7 @@ def smoke(transport, limit):
         return liveness("busy", "busy with a job, so no smoke job was run")
     if rc < 0:
         return liveness("error", f"answered with an error: the transport ended on signal {-rc}", None, took)
-    m = re.search(rb"^1/1 ([A-Z-]+)\b", out, re.M)
-    verdict = m.group(1).decode() if m else None
+    verdict = mutant_verdict(out)
     if verdict == "CAUGHT" and rc == 0:
         return liveness("ok", f"smoke mutant CAUGHT in {took:.1f} s", verdict, took)
     if verdict and verdict != "CAUGHT":
@@ -1020,8 +1645,9 @@ def check_box(transport, min_free, limit):
             "stale": stale_check(rep, status, why)}
     if status == "no-answer":      # the same transport just failed to connect: a smoke job would only wait for the same refusal
         host["liveness"] = liveness("no-answer", why)
+        host["node"] = node_of(host["liveness"], b"")
     else:
-        host["liveness"] = smoke(transport, limit)
+        host["liveness"], host["node"] = smoke(transport, limit)
     host["ok"] = all(host[c]["ok"] for c in CHECKS)
     return host
 
@@ -1067,7 +1693,8 @@ def health(argv):
         except Exception as e:      # whatever a box sends, it is that box's trouble: the next one is still checked
             why = f"could not check: {type(e).__name__}"
             hosts.append({"host": box_name(transport), "ok": False, "disk": disk_check(None, "not-run", why, min_free),
-                          "stale": stale_check(None, "not-run", why), "liveness": liveness("not-run", why)})
+                          "stale": stale_check(None, "not-run", why), "liveness": liveness("not-run", why),
+                          "node": node_check("not-run", why)})
     statuses = [h[c]["status"] for h in hosts for c in CHECKS]
     code = (1 if any(s in FAILED for s in statuses) else 2 if any(s not in ("ok", "busy") for s in statuses)
             else BUSY if "busy" in statuses else 0)
@@ -1098,6 +1725,8 @@ def main(argv):
         return worker_health(argv[1:])
     if argv[:1] == [SMOKE_WORD]:
         return worker_smoke(argv[1:])
+    if argv[:1] == [COMMIT]:
+        return worker_commit(argv[1:])
     return die(USAGE)
 
 

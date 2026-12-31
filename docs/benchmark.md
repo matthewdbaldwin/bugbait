@@ -21,8 +21,8 @@ re-ran every mutant.** To reproduce them:
 
 **Run it in a throwaway virtual machine or container.** It executes third-party code: the two repos' test suites, their
 dependencies, and two mutation tools running deliberately broken versions of that code. The script gives child processes an
-empty `HOME`, new for each repo and each run, and passes on only `PATH`, `TERM`, `TZ`, locale, proxy and certificate
-variables, so tokens, cloud credentials and the SSH agent are not in their environment. That is not a sandbox: they run as
+empty `HOME`, new for each repo and each run, and passes on only `PATH`, `TERM`, `TZ`, locale, proxy, certificate
+and `LD_LIBRARY_PATH` variables, so tokens, cloud credentials and the SSH agent are not in their environment. That is not a sandbox: they run as
 your user, so they can read any file you can and, on Linux, the script's own environment through `/proc`. A proxy URL that
 carries a password is passed on.
 

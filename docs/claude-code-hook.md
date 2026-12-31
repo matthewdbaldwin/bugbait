@@ -66,12 +66,14 @@ differences. Tests, anything under `tests/`, `test/`, `__tests__/`, `__mocks__/`
   for `index`) or import it by a relative path or `@/`. In each group, those come first that have the name or import
   it, then by name before import, then the nearest. Imports are read from the text: no bundler aliases but `@/`, and no re-exports are followed. A changed test that
   never loads the file is run too; if none of the chosen tests loads it, the canary says so and the file is skipped.
-- **`e2e` and `integration` tests are never chosen:** those under a directory with `e2e` or `integration` as a word
-  of its name (`e2e-tests/`, `db-integration/`, and so a `crm-integration/` package too, which is then never checked),
-  and those named
-  `x.e2e.test.js` or `x.integration.test.js`, in any case. With vitest, which takes a path as a part of a path, a test
-  whose path is part of one of theirs is left out too. A test of that kind under another name is not recognised. Mutated code runs against whatever the chosen tests connect to:
-  a test that writes to a real database or service will do so with broken code.
+- **`e2e` and `integration` tests are never chosen:** those under a directory with `e2e` as a word of its name
+  (`e2e-tests/`, `web-e2e/`), under `db-integration/` or `api-integration/` (in either word order, so `integration-db/` too), under a test directory for integration
+  (`integration/`, `integration-tests/`, `tests/crm-integration/`), and those named `x.e2e.test.js` or
+  `x.integration.test.js`, in any case. With vitest, which takes a path as a part of a path, a test whose path is part
+  of one of theirs is left out too. Another directory with `integration` in its name, such as a `crm-integration/` or
+  `payment_integration/` folder, is taken for a feature folder and its tests are run. A test of that kind under another
+  name is not recognised. Mutated code runs against whatever the chosen tests connect to: a test that writes to a real
+  database or service will do so with broken code.
 - **Command:** `node_modules/.bin/jest --ci --runInBand --runTestsByPath FILE..` or `CI=true node_modules/.bin/vitest
   run FILE..`, from the package's directory. The CI settings stop the run of your unchanged tree from writing new
   snapshot files into it. `BUGBAIT_HOOK_TEST_CMD` is for Python files and is not used here.
@@ -189,7 +191,7 @@ about a file checked in an earlier one, and is not a statement that every change
 | File's diff over 20000 characters, `BUGBAIT_HOOK_MAX_DIFF` unset | (in the note) | The model gets it in parts; the generator reads it whole (Python only) | "the model saw K of N parts of FILE's diff" when some were left | only if the budget left parts out |
 | File's diff over a `BUGBAIT_HOOK_MAX_DIFF` you set | `huge-diff` | Not sent to the model; the generator reads it whole (Python only: a JavaScript or TypeScript file then gets no mutant) | "FILE not sent to the model: its diff is over BUGBAIT_HOOK_MAX_DIFF (N)", or "... BUGBAIT_HOOK_MAX_DIFF is 0" | no |
 | Only pytest can run the module's tests and `python3` cannot find it | `no-runner` | File skipped | "FILE skipped: TEST needs pytest, which python3 cannot import" | no, until the command changes |
-| The test command runs no test (exit 5) | `no-tests` | Nothing mutated | "no mutants run for FILE: its test command ran no tests" | noted again |
+| The test command runs no test (exit 5, or jest or vitest finding no test file) | `no-tests` | Nothing mutated | "no mutants run for FILE: its test command ran no tests" | noted again |
 | More changed files than `BUGBAIT_HOOK_MAX_FILES` | (in the note) | Newest N are tested | "N more changed file(s) not tested" | yes |
 | The cap left generated candidates out | (in the note) | A sample of N is run; a block says so too | "only N of M generated mutants run for FILE" | no |
 | The changed lines hold nothing the generator can mutate, and no model adds any | `nothing-to-mutate` | Allow | "no mutant to make on the changed lines of FILE" | no |
@@ -198,11 +200,11 @@ about a file checked in an earlier one, and is not a statement that every change
 | Under 15 s of budget left for the next file | `budget` | Remaining files skipped | "out of time before ..." | yes |
 | Heavy-job lock held until the budget ran out | `lock-busy` | Job cancelled, remaining files skipped | "... held the heavy-job lock ..." | yes |
 | `mutation-generate`, `mutation-propose` or `mutate-job` not found | `tool-missing` | Allow; with only `mutation-propose` missing the generator's verdict stands | "... was not found" | yes |
-| The tests pass with the file made unimportable, or it is not UTF-8 | `not-imported` | File skipped, nothing sent | "the tests do not run the copy of FILE" | noted again |
+| The tests pass with the file made unimportable (but see `no-tests` for a jest or vitest run that found no test file), or it is not UTF-8 | `not-imported` | File skipped, nothing sent | "the tests do not run the copy of FILE" | noted again |
 | The canary gets no verdict (flaky tests, say) | `canary-failed` | File skipped, nothing sent | "the canary for FILE got no verdict ..." | noted again |
 | Baseline red (the test module already fails) | `baseline-red` | Nothing mutated | "no mutants run for FILE: baseline red ..." | noted again |
-| The model cannot be reached or run, or its reply holds no list | `propose-failed` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "mutation-propose could not run for FILE (its error)" | no |
-| Model too slow | `propose-timeout` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "the model did not answer in time for FILE" | only if the budget shortened the wait |
+| The model cannot be reached or run, or its reply holds no list | `propose-failed` | The generator's verdict stands (JavaScript has none: no mutant runs; TypeScript still runs the [fixed operators](typescript-operators.md), and the file is not reported as caught) | "mutation-propose could not run for FILE (its error)" | no |
+| Model too slow | `propose-timeout` | The generator's verdict stands (JavaScript has none: no mutant runs; TypeScript still runs the [fixed operators](typescript-operators.md), and the file is not reported as caught) | "the model did not answer in time for FILE" | only if the budget shortened the wait |
 | Every proposed entry rejected by `mutate --check`, or in another file | `propose-empty` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "no usable mutant proposed for FILE" | no |
 | Batch file missing or unreadable after a good exit | `propose-invalid` | The generator's verdict stands (JavaScript and TypeScript have none: no mutant runs) | "mutation-propose wrote no usable batch for FILE" | no |
 | Another `mutate-job` refusal (bad batch, limits, died, cancelled) | `job-problem` | Nothing counted | "no mutants run for FILE: PROBLEM" | noted again if from the canary, else no |
@@ -244,8 +246,9 @@ job that runs on until its `--job-cap`.
    `BUGBAIT_HOOK_BASE` to the branch point.
 2. **Blocking.** `decision: block` is used because it puts the survivors in front of the agent before the turn ends.
    `stop_hook_active` bounds it to once.
-3. **Languages.** Python has rule-based mutants; JavaScript and TypeScript have the model's only, until there are rules
-   for them. The runners' own related-test commands are not used: they can pick far more files than test the change.
+3. **Languages.** Python has rule-based mutants. TypeScript has the model's and four
+   [fixed operators](typescript-operators.md) that `mutation-propose` drafts beside them; JavaScript has the model's only.
+   Both need a model configured, since that is when the hook calls `mutation-propose`. The runners' own related-test commands are not used: they can pick far more files than test the change.
 4. **Generator first, model optional.** A model asked for a few mutants can miss the obvious ones: for
    `return 0 if total >= 50 else 5`, tested only with 100, one caught mutant reads as "all caught" while `>=` to `>` and
    `5` to `6` survive. Rules give the same mutants every time, locally. The model, only the one already configured for

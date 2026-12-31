@@ -41,18 +41,20 @@ class SlowSlots(slots.Base):
         self.assert_gone(self.pid())
 
     def test_a_signal_stops_a_slot_and_its_transport(self):
+        seen, here, pid = (os.path.join(self.tmp.name, n) for n in ("seen", "here", "pid"))
+        # entry 0 is run here: the second time (alone, beside the slot) it says so and waits
+        es = self.entries(e0=f"if grep -q LINE0 code.txt; then if test -e {seen}; then touch {here}; sleep 60; fi; touch {seen}; fi")
         spec = os.path.join(self.tmp.name, "b.json")
         with open(spec, "w") as fh:
-            slots.json.dump(self.entries(), fh)
+            slots.json.dump(es, fh)
         p = subprocess.Popen([sys.executable, slots.MUTATE, "--isolate", "--shards", "2", "--batch", spec], cwd=self.repo,
                              env={**os.environ, "MUTATE_RECHECK_HOSTS": self.hung()}, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
         self.addCleanup(p.kill)
-        for _ in range(600):
-            if os.path.exists(os.path.join(self.tmp.name, "pid")):
-                break
+        end = time.monotonic() + 120
+        while not (os.path.exists(here) and os.path.exists(pid) and os.path.getsize(pid)):
+            self.assertLess(time.monotonic(), end, "the re-check never had both its local run and its slot going")
             time.sleep(0.05)
-        time.sleep(0.2)
         p.terminate()
         self.assertEqual(p.wait(timeout=60), 130)
         self.assert_gone(self.pid())

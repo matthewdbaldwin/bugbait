@@ -1,0 +1,10 @@
+{
+  "name": "bugbait-test-runners",
+  "private": true,
+  "description": "The real runners tests/test_stop_hook_js_real.py drives the Stop hook with: npm ci here, then run it.",
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "jest": "30.5.2",
+    "vitest": "4.1.12"
+  }
+}

@@ -39,7 +39,8 @@ MARKER = ".bugbait-bench"                                     # marks the workdi
 RESERVED = ("venv", "tools", "tmp", "home")                   # the workdir's own directories, never a repo id
 # What a child process inherits. Everything else (tokens, cloud and agent variables, the real HOME) stays out.
 KEEP_ENV = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-            "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS")
+            "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+            "LD_LIBRARY_PATH")   # a Python outside its build prefix (setup-python on our runners) needs it to start
 
 CAUGHT, SURVIVED, TIMEOUT, NO_VERDICT = "caught", "survived", "timeout", "no_verdict"
 NOT_EXPRESSIBLE, UNSTABLE, MISSING = "not_expressible", "unstable", "missing"

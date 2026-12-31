@@ -5,7 +5,8 @@
 ## How a run works
 
 1. `mutbox run batch.json -- CMD` packs the working tree (tracked files with your uncommitted edits, untracked files
-   git does not ignore, and `node_modules`; skip that last one with `--no-node-modules`) and the batch into one tar stream.
+   git does not ignore, and `node_modules` when the box has no copy of it yet, [below](#node_modules-is-sent-once); skip
+   it altogether with `--no-node-modules`) and the batch into one tar stream.
 2. It pipes the stream to a transport command. On the other end, `mutbox worker` unpacks it, commits it to a throwaway
    repo and runs `mutate --isolate --batch` there.
 3. Verdict lines and the exit code come back. Your tree is never written to.
@@ -16,24 +17,66 @@ the small result files for 24 hours; a later run removes the folder after that. 
 
 ### Disk budget
 
-Before a job unpacks, the worker keeps its `jobs/` folder inside a size budget as well as the 24-hour limit: it drops
-the oldest job folders until `jobs/` plus this job's expected size fits the cap and the disk has the floor plus that size
+Before a job unpacks, the worker keeps its `jobs/` folder and the [kept `node_modules`](#node_modules-is-sent-once)
+inside one size budget, as well as the 24-hour limit on job folders: it drops the kept copy used longest ago, then the
+oldest job folders, until both together plus this job's expected size fit the cap and the disk has the floor plus that size
 free, so the cap holds even counting the job that is about to unpack. The worker holds the box lock while it does this, and a job keeps
-that lock until it and everything it started has ended, so no job is running at that point and every folder is droppable. If even an empty `jobs/` would leave less than the floor
-free, the worker refuses the job with exit 2 and a one-line problem on stderr, before "job started". `mutate-job` reads an
-exit 2 with no summary as "nothing ran on the box", runs the batch locally and keeps the box's words in `boxNote`.
+that lock until it and everything it started has ended, so no job is running at that point and every folder is droppable. If even with every droppable folder gone less than the floor
+would be free, the worker refuses the job with exit 2 and a one-line problem on stderr, before "job started". `mutate-job` reads an
+exit 2 with no summary as "nothing ran on the box", runs the batch locally and keeps the box's words in `boxNote`, which says the box was skipped when the tests were red there.
 
 | Setting | Default (60 GB disk) | Meaning |
 |---|---|---|
-| `MUTBOX_JOBS_MAX_GB` | half the filesystem (30 GB on a 60 GB filesystem) | Cap on everything under `jobs/`. |
+| `MUTBOX_JOBS_MAX_GB` | half the filesystem (30 GB on a 60 GB filesystem) | Cap on everything under `jobs/` and the kept `node_modules`, together. |
 | `MUTBOX_MIN_FREE_GB` | 10% of the filesystem, at least 2 GB (6 GB on a 60 GB filesystem) | Free space that must stay free; below it a job is refused. |
 | `MUTBOX_JOB_ESTIMATE_GB` | largest job folder, at least 1 GB | Space this job is expected to need, on top of the floor. |
 | `MUTBOX_KEEP_TREE` | unset | `1` keeps a finished job's unpacked tree for the 24 hours. |
 
-A cap below the job estimate keeps no history: every finished folder is dropped on each run. It never causes a refusal; only the floor does.
+A cap below the job estimate keeps no history: every finished folder and every kept copy the job does not use is
+dropped on each run. It never causes a refusal; only the floor does.
 
 A worker killed outright (a dropped connection, SIGTERM) leaves a `.running` file in its folder. That folder is dropped
 like any other by the next worker, by size or by the 24-hour rule; the marker protects nothing, it only shows the worker did not end cleanly.
+
+## node_modules is sent once
+
+A box has no token for private packages, so `node_modules` goes from your machine, and it is often the largest part of a
+job by far. The box keeps what it was sent and a later job sends a folder only when it changed.
+
+**The key.** A folder that holds npm's `node_modules/.package-lock.json` is keyed by the sha256 of its path in the tree,
+that file and, when the folder has one, `.prisma/client/schema.prisma` (`prisma generate` rewrites it and leaves the
+lockfile alone). The root one and nested ones (`web/node_modules`) each have their own. A folder without the lockfile
+(yarn, pnpm, hand-made), or one that is a symbolic link, has no key and is sent whole every time. Before it keeps a
+folder, the box computes the key of what it unpacked, and refuses the job (exit 2) if that is not the key it was told.
+
+**The exchange.** `run` sends the tree, the batch and the keys, with no bytes of the keyed folders. A box that has them
+all hard-links them into the job and runs it. A box that lacks one answers 76 with the keys, before "job started", and
+`run` sends once more to the same box with those folders: `mutbox: sent node_modules again: PATH` (also on a box's first
+job). Just before that each folder is hashed again, and one that changed is sent whole and not kept
+(`mutbox: node_modules changed during the run, sent uncached: PATH`). A folder that changes while it is being sent is not
+kept and the job does not run, exit 2 (`mutbox: node_modules changed while it was sent, not kept: PATH`). A 76 that names no key, or one this run did not
+list, sends every keyed folder. A second 76, or 73 (the box could not link a kept folder into the job), counts as the box
+refusing: the next box is tried, and with none left the run is exit 2 "could not reach a free box" (`mutate-job` then
+runs the batch here and counts the bounce as `other`).
+
+**When a kept copy is not your folder.** The box never compares the copy's files with yours:
+
+- A package patched by hand, with the hidden lockfile unchanged, is not sent again.
+- The job's files are hard links to the kept ones, so a suite that rewrites a file inside `node_modules` in place changes
+  what later jobs get. Nothing detects it.
+- A suite runs as the worker user, so it can also write the cache directly.
+
+`mutbox run --no-modules-cache` sends everything whole and uses no kept copy. `rm -r /var/lib/mutbox/modules` on the box,
+while no job runs, throws them all away.
+
+**Room.** The copies are in `modules/` under `MUTBOX_STATE`, readable by the worker user only. One cap covers the job
+folders and these copies together ([Disk budget](#disk-budget), and `mutbox health`'s `disk` check), and when room is
+needed the copy used longest ago goes first, before any job folder. A job's own copies are not dropped while it starts. A folder there is no room to keep is
+used by its job only (`mutbox: node_modules not cached, no room: PATH`). `modules/` may be a mount of its own; where it
+and `jobs/` are on two filesystems the files are copied, not linked.
+
+A worker installed before this ignores the keys and gets no `node_modules`, so its baseline is red: run
+`mutbox/install-worker.sh` on every worker before you move the `mutbox` that calls them. Nothing new is needed on the box.
 
 ## Choosing where to send it
 
@@ -124,6 +167,9 @@ It creates the user `mutbox`, installs the tools root-owned in `/opt/mutbox`, ma
 memory (`MEMORY_MAX`, default 3G; `CPU_QUOTA` optional), and puts your key, forced to `mutbox-ssh`, in the root-owned
 `/etc/ssh/mutbox_authorized_keys`. It edits sshd's config and reloads it, so read the script first.
 
+It also records the checkout's commit in `/opt/mutbox/commit`, which `mutate-job where` compares with its caller's. From a
+copy of the files with no `.git`, pass `BUGBAIT_COMMIT=SHA` (40 hex), or nothing is recorded and `where` says so.
+
 ### A box the worker shares with other services
 
 A dedicated box is still the safe choice. On a shared one, two things matter:
@@ -170,8 +216,8 @@ On the caller, add to `~/.ssh/config`:
         IdentityFile ~/.ssh/your_mutbox_key
         IdentitiesOnly yes
 
-Check it: `ssh mutbox-worker id` should be refused with "only `worker [--shards N] [--timeout S]`, `worker-health` or
-`worker-smoke` is allowed". Then run `mutbox health` (next section).
+Check it: `ssh mutbox-worker id` should be refused with "only `worker [--shards N] [--timeout S]`, `worker-commit`,
+`worker-health` or `worker-smoke` is allowed". Then run `mutbox health` (next section).
 
 ## Checking a worker's health
 
@@ -181,30 +227,38 @@ them, and exits non-zero when one is not fit to take a job:
 
     $ MUTBOX_HOSTS=box-a,box-b mutbox health
     box-a: ok
-      disk      ok    41.2 GB free (at least 6.0 GB), job folders 0.3 GB of a 30.0 GB cap
+      disk      ok    41.2 GB free (at least 6.0 GB), job folders and kept node_modules 0.3 GB of a 30.0 GB cap
       stale     ok    none
       liveness  ok    smoke mutant CAUGHT in 2.4 s
+      node      ok    Node smoke mutant CAUGHT
     box-b: FAIL
-      disk      FAIL  0.0 GB free (at least 6.0 GB), job folders 2.1 GB of a 30.0 GB cap: too little free
+      disk      FAIL  0.0 GB free (at least 6.0 GB), job folders and kept node_modules 2.1 GB of a 30.0 GB cap: too little free
       stale     FAIL  312 processes from job folders that are gone or finished; oldest 3d 4h
       liveness  FAIL  answered with an error: exit 2: mutbox: the smoke job could not run on this box: No space left on device
+      node      --    not run: the liveness check did not pass
     $ echo $?
     1
 
 | Check | What it reads | FAIL when |
 |---|---|---|
-| `disk` | Free space on the filesystem holding `jobs/`, the size of `jobs/`, and its cap. | Less is free than `--min-free-gb N` (default: the box's own floor, its `MUTBOX_MIN_FREE_GB`), or `jobs/` is over the cap (its `MUTBOX_JOBS_MAX_GB`). |
+| `disk` | Free space on the filesystem holding `jobs/`, the size of `jobs/` and the kept `node_modules` together, and the cap on that. | Less is free than `--min-free-gb N` (default: the box's own floor, its `MUTBOX_MIN_FREE_GB`), or the two together are over the cap (its `MUTBOX_JOBS_MAX_GB`). |
 | `stale` | The worker user's processes whose working directory or executable is in a job folder whose job is over. | There is at least one. The line gives the count and the oldest one's age. |
 | `liveness` | The box's own built-in smoke job (a two-line source file, a test, one mutant the test catches), run there as any job is: unpacked tree, throwaway repo, `mutate`. | It does not come back `CAUGHT` within `--timeout SECS` (default 120). The line says which: the box did not answer, answered with an error, or returned the wrong verdict. |
+| `node` | A second built-in smoke job, run by the same request once the first has passed: a package folder (`web/`) with a dependency under `web/node_modules`, a `node --test` test that needs it, and one mutant. It shows that Node runs in the job environment and that a `node_modules` folder git does not hold reaches the test. Nothing of a caller's is in it, and no vitest or jest is installed for it. | The box has no `node` on the job's `PATH` (`node not found`), the fixture cannot be written (`fixture not built`), the baseline is red, or the verdict is not `CAUGHT`. It is `not run` (exit 2, not a failure) when the worker's `mutbox` is older than the Node job (run `mutbox/install-worker.sh` on it again), and when the liveness check did not pass. The Node job has `--timeout SECS` of its own, counted from the first job's verdict: past that it is `did not answer`, and `liveness`, which times the first job only, keeps its answer. |
+
+A box that wrote an answer and then did not end its connection within the limit has that answer read: a first verdict that is
+not a pass is the wrong verdict, and a `node-smoke:` line is the `node` result. A box that gave both answers and still did
+not end is not healthy: `node` is `fail` with its answer and "the box then did not end within N s", exit 1. A wrong Node
+verdict keeps its own status (`wrong-verdict`, exit 1), and an answer this `mutbox` cannot read stays `not-run`, exit 2.
 
 `health` kills no process of an old job and removes no folder but its own smoke job's; clearing a box is yours to do.
 
 | Exit | Meaning |
 |---|---|
 | 0 | Every check passed on every box. |
-| 1 | A check failed. A box that cannot be reached fails its own three checks; the other boxes are still checked. |
+| 1 | A check failed. A box that cannot be reached fails its own checks; the other boxes are still checked. |
 | 2 | Nothing failed, but a check could not be made (`not-run`): a report that cannot be read or was cut off, a box with no `/proc`, a transport that does not end in `worker`. Also a bad flag, a setting that does not parse, or a `$HOME` that is not your account's (no box is contacted). |
-| 75 | Nothing failed and nothing was unreadable, but a box was busy with a job, so it got no smoke job (liveness `busy`). Its disk and stale checks were still made. |
+| 75 | Nothing failed and nothing was unreadable, but a box was busy with a job, so it got no smoke job (liveness and node `busy`). Its disk and stale checks were still made. |
 
 1 wins over 2, and 2 over 75. `--json` prints one line instead:
 
@@ -212,7 +266,8 @@ them, and exits non-zero when one is not fit to take a job:
       "disk": {"ok": true, "status": "ok", "free_bytes": 44237532364, "min_free_bytes": 6442450944, "jobs_bytes": 322122547,
                "cap_bytes": 32212254720, "detail": "41.2 GB free (at least 6.0 GB), ..."},
       "stale": {"ok": true, "status": "ok", "count": 0, "oldest_s": null, "detail": "none"},
-      "liveness": {"ok": true, "status": "ok", "verdict": "CAUGHT", "seconds": 2.4, "detail": "smoke mutant CAUGHT in 2.4 s"}},
+      "liveness": {"ok": true, "status": "ok", "verdict": "CAUGHT", "seconds": 2.4, "detail": "smoke mutant CAUGHT in 2.4 s"},
+      "node": {"ok": true, "status": "ok", "detail": "Node smoke mutant CAUGHT"}},
       ...]}
 
 A `status` is one of `ok`, `fail`, `no-answer`, `error`, `wrong-verdict`, `busy`, `not-run`. A figure is `null` when the box
@@ -222,6 +277,9 @@ From cron, every half hour, with output (and so cron's mail) only when something
 not counting as wrong:
 
     */30 * * * * MUTBOX_HOSTS=box-a,box-b /path/to/bin/mutbox health > "$HOME/.mutbox-health" 2>&1 || [ $? -eq 75 ] || cat "$HOME/.mutbox-health"
+
+A worker installed before the Node smoke job makes this exit 2 on every run until `mutbox/install-worker.sh` is run on it
+again: reinstall the workers before you move the `mutbox` that cron runs.
 
 Only exit 75 is passed over: a failed check (1) and a check that could not be made or a `health` that could not run (2)
 still mail. A box that is busy on every run for longer than your longest job is stuck; 75 alone will not tell you, so look
@@ -236,8 +294,9 @@ with its last word, `worker`, replaced.
 
 | Request | What the box does |
 |---|---|
+| `ssh NAME worker-commit` | Runs `mutbox worker-commit`: prints the commit `install-worker.sh` recorded in `/opt/mutbox/commit`, or nothing. `mutate-job where` asks it of the box it names and reports a difference from its own commit in `"boxVersion"`. |
 | `ssh NAME worker-health` | Runs `mutbox worker-health`: reads the box's own settings, `jobs/`, `/proc` and `/proc/locks`, prints one JSON line, and creates, locks, removes and signals nothing. |
-| `ssh NAME worker-smoke` | Runs `mutbox worker-smoke`: one job like `worker`'s, on a fixture built into the box's own copy of `mutbox`. It reads nothing from the caller, not even stdin, so the tree, the batch and the test command are the box's; a stream sent with it is ignored and its command never runs. It takes the box's lock (a busy box answers 75), runs under the box's own limit of 120 s with no rerun, and skips both clean-ups a normal job starts with, the 24-hour rule and the size budget, so it removes nobody's job folder. When it ends, with a verdict, an error or because `health` gave up on it, it kills what it left running from its own folder and removes that folder. |
+| `ssh NAME worker-smoke` | Runs `mutbox worker-smoke`: one job like `worker`'s, on a fixture built into the box's own copy of `mutbox`. It reads nothing from the caller, not even stdin, so the tree, the batch and the test command are the box's; a stream sent with it is ignored and its command never runs. It takes the box's lock (a busy box answers 75), runs under the box's own limit of 120 s with no rerun, and skips both clean-ups a normal job starts with, the 24-hour rule and the size budget, so it removes nobody's job folder. When it ends, with a verdict, an error or because `health` gave up on it, it kills what it left running from its own folder and removes that folder. After that job passes it runs the Node one in a second folder inside the same job folder and prints one more line, `node-smoke: ok`, `node-smoke: fail: REASON` or `node-smoke: wrong-verdict: V`; the exit code stays the first job's, so a caller's `mutbox` from before the Node job reads the answer as it always did. |
 
 The smoke job makes no room and asks for none: its fixture is a few KB, so it runs even on a box whose free space is under
 the floor, where `worker` would refuse a job. That is deliberate. `liveness` answers "can this box run a job at all", the

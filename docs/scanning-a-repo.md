@@ -27,6 +27,18 @@ Exit 0 every mutant caught, 1 a survivor (a mutant no test ran counts as one), 2
 the same facts, per file and in total, including `judged`, `skipped` and the wall time. Survivors of a skipped file are
 listed again from its record, so the exit code is the same on every run until something changes.
 
+## Where it runs
+
+Each file's batch goes to the mutation box (`mutbox run`) when `mutate-job where` says a batch from here would; `--local`, or
+`MUTATE_JOB_MUTBOX=off`, keeps the scan on this machine. The baseline always runs here, and the per-file records are written
+here either way. The box runs on a copy of the tree, sees only `PATH` and `LANG`, and keeps no per-mutant cache. When it
+judges nothing (unreachable, busy, the tests red there), `scan` says so and runs the rest of the files here. A box run
+past the batch's job cap (mutate-job's `MUTATE_JOB_CAP`, else its default) is stopped and treated the same way. Stopping the scan
+(Ctrl-C, SIGTERM, SIGHUP) stops its box run.
+
+Two cases differ. A box that is lost after the job started makes that file a problem: nothing is recorded and it is not
+rerun here. A file the box is not sent (git-ignored, or an untracked env file, named with `--extra`) is judged here.
+
 ## What invalidates a file's record
 
 A record is found by a hash of the following. Change any of them and the file is judged again:
@@ -38,7 +50,7 @@ A record is found by a hash of the following. Change any of them and the file is
 | the test command | any word of CMD, and the directory it runs from (relative to the repo root) |
 | the file's `--extra` entries | an entry added, removed or edited |
 | the sample | `--max` or `--seed` |
-| the tool | any byte of `bin/bugbait`, `bin/mutate` or any `.py` file of the `bugbait/` package (a new release, or a new mutation rule). `bin/mutate-job`, `bin/mutbox` and the other tools are not used by `scan` and not hashed |
+| the tool | any byte of `bin/bugbait`, `bin/mutate` or any `.py` file of the `bugbait/` package (a new release, or a new mutation rule). `bin/mutate-job`, `bin/mutbox` and the other tools are not hashed |
 
 A changed test therefore invalidates every file: a test can change what any file's mutants do, and the cost of being wrong
 is a verdict about tests that no longer exist.
@@ -94,5 +106,5 @@ Not measured:
 - A change to a file that other files import (run 3 changed a leaf), and what the stale-neighbour limit above would miss on this
   library.
 - Libraries other than tomli, JavaScript or other languages (`scan` finds Python files only; `--extra` can add entries for any file),
-  `--max`, `--isolate`, `--extra` and mutbox, which `scan` does not use.
+  `--max`, `--isolate`, `--extra`, and a scan run on the mutation box (these timings are all from local runs).
 - Runs 2 and 3 were each started right after the run before; a cache older than the last tool change was not tried, beyond the test.

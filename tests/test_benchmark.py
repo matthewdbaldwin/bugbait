@@ -986,7 +986,8 @@ class Safety(Temp):
     def test_children_get_no_credentials_and_a_throwaway_home(self):
         secrets = {"GH_TOKEN": "t", "NPM_TOKEN": "t", "AWS_SECRET_ACCESS_KEY": "k", "SSH_AUTH_SOCK": "/s",
                    "ANTHROPIC_API_KEY": "k", "XDG_CONFIG_HOME": "/c", "NODE_OPTIONS": "--x", "HOME": "/real"}
-        with unittest.mock.patch.dict(os.environ, secrets):
+        kept = {"LD_LIBRARY_PATH": "/opt/py/lib"}   # without it a relocated Python does not start
+        with unittest.mock.patch.dict(os.environ, dict(secrets, **kept)):
             ctx = self.ctx()
             env = ctx.env()
         for name in secrets:
@@ -995,6 +996,7 @@ class Safety(Temp):
         self.assertEqual(env["HOME"], os.path.join(ctx.workdir, "home"))
         self.assertTrue(os.path.isdir(env["HOME"]))
         self.assertIn("PATH", env)
+        self.assertEqual(env["LD_LIBRARY_PATH"], kept["LD_LIBRARY_PATH"])
 
     def test_a_dirty_bugbait_tree_is_flagged(self):
         for status, want in (("", "abc1234"), (" M bin/mutate\n", "abc1234 (uncommitted changes)")):

@@ -46,7 +46,7 @@ changed. We read these in December 2026, not exhaustively, and they change, so c
 | 📡 `mutbox` | Ships your working tree and batch to another machine and brings the verdicts home. |
 | ✍️ `mutation-propose` | Asks a model (any OpenAI-style server, or any command) to draft the batch for a diff, and keeps only the entries `mutate --check` accepts. Optionally logs counts of how each proposer's mutants fared and feeds the worst classes back into its prompt. [Setup and troubleshooting](docs/drafting-mutants.md). |
 | 🪝 `bugbait-stop-hook` | An opt-in Claude Code Stop hook: mutation-tests the changed lines of the Python files the agent edited (generated mutants, no model needed) and of JavaScript and TypeScript files (model mutants, run with vitest or jest) and hands survivors back before the turn ends. [Setup and design](docs/claude-code-hook.md). |
-| 🔐 `mutbox-ssh` | The SSH forced command on a worker: it starts `mutbox worker`, or for `mutbox health` the fixed `worker-health` and `worker-smoke`, and nothing else. |
+| 🔐 `mutbox-ssh` | The SSH forced command on a worker: it starts `mutbox worker`, or for `mutbox health` the fixed `worker-health` and `worker-smoke`, for `mutate-job where` the fixed `worker-commit`, and nothing else. |
 | 🏗️ `mutbox/install-worker.sh` | Sets up a worker box. |
 
 ## 📋 Requirements
@@ -270,6 +270,7 @@ reproduce, or to measure another model on the same rows:
 `accepted`) and prints the precision, the recall, the counts, the model and the date. A row whose call fails is listed as
 unscored and left out of both rates; a rate with nothing to divide by prints `n/a`. A line that is not a row exits 2 and
 names the line. The numbers above are one run of one model; a model, a prompt or a sampler change moves them.
+One of the 66 rows was updated after that run, because the line it quotes changed; the numbers were not measured again.
 
 ## ↩️ Do the new tests need the change?
 
@@ -304,19 +305,24 @@ for byte whatever happens, Ctrl-C included. `--json` prints one line for scripts
 `mutbox` tars up your tree, pipes it over SSH to a worker, runs the batch there and streams the verdicts back.
 Point it with `MUTBOX_HOSTS` or `MUTBOX_TRANSPORT`, or define an SSH host called `mutbox-worker`.
 
+A worker keeps the `node_modules` folders it was sent, keyed by npm's hidden lockfile (and the generated Prisma
+schema), so a later job sends one only when it changed. It does not compare the kept files with yours: after patching a package by hand, use
+`mutbox run --no-modules-cache` ([details](docs/remote-workers.md#node_modules-is-sent-once)).
+
 ⚠️ `mutate-job` uses `mutbox-worker` automatically if that name resolves. Set `MUTATE_JOB_MUTBOX=off` to stay local.
 
 ⚠️ A temporary `HOME` does not hide your SSH setup, so `mutbox` contacts no box when `$HOME` is not your account's home,
 and the batch runs locally. `MUTBOX_ALLOW_OTHER_HOME=1` overrides that
 ([why](docs/remote-workers.md#a-temporary-home-does-not-reach-your-boxes)).
 
-A worker keeps its job folders under a size budget, not only for 24 hours: before each job it drops the oldest finished
-folders until the folders plus an estimate for the new job fit `MUTBOX_JOBS_MAX_GB` (default half the filesystem), and it
-refuses the job, so `mutate-job` runs it locally, when less than `MUTBOX_MIN_FREE_GB` would stay free. The unpacked tree is
+A worker keeps its job folders and kept `node_modules` under one size budget, and job folders only for 24 hours: before
+each job it drops the kept copy used longest ago, then the oldest finished job folders, until they plus an estimate for the
+new job fit `MUTBOX_JOBS_MAX_GB` (default half the filesystem), and it refuses the job, so `mutate-job` runs it locally, when less than `MUTBOX_MIN_FREE_GB` would stay free. The unpacked tree is
 deleted when the job ends. A worker installed before this needs `mutbox/install-worker.sh` run again to get it.
 
 `mutbox health` checks every worker and exits non-zero when one is not fit to take a job: too little free disk or job
-folders over their cap, processes left behind by jobs that have ended, or a smoke mutant that does not come back `CAUGHT`.
+folders and kept `node_modules` over their cap, processes left behind by jobs that have ended, a smoke mutant that does not come back `CAUGHT`, or a Node smoke job that fails (a worker installed before
+that job shows it as not run until `mutbox/install-worker.sh` is run on it again).
 Add `--json` for one line of facts; it suits a cron job ([details](docs/remote-workers.md#checking-a-workers-health)).
 
 ⚠️ A worker runs the code you send it, with no sandbox. Read [docs/remote-workers.md](docs/remote-workers.md) first.
@@ -362,6 +368,9 @@ Add `--json` for one line of facts; it suits a cron job ([details](docs/remote-w
   the mutation only through a child process, only the first file runs and the mutation reads SURVIVED. Pass `--no-coverage-map` for such a suite. A `coverageThreshold` in the runner's
   config fails each per-file coverage run, so the batch falls back to the whole command (stderr says so). Each test file's run gets four times
   `--timeout`, one after another. The map is rebuilt on every batch.
+- The map also narrows a command that first changes folder, `cd web && <one of the commands above>`, including the form `mutate-job` sends
+  when it takes a batch given from `web/` to a box: it is narrowed as the same command run in `web/` is. Anything more (a second command after
+  it, a `;`, a `||`, a variable in the folder name) runs whole.
 - `mutate-job`'s "light lane" reads test timings that your own test runner would record with
   `bugbait.module_timings.record`. No runner ships here, so by default every job takes the one-heavy-job lock
   (`~/.cache/heavy-job.lock`).
@@ -389,9 +398,9 @@ skip into a failure. CI installs neither. What each file covers:
 |---|---|
 | `mutate` and its checks, limits, report, cache | `test_mutate`, `test_mutate_check_js`, `test_mutate_js_coverage`, `test_mutate_verdict_cache`, `test_limits`, `test_report`, `test_module_timings`, `test_cli_safety` |
 | `mutation-generate`, `mutation-propose`, `judge-score` | `test_mutation_generate`, `test_mutation_propose`, `test_judge`, `test_judge_seed` |
-| `mutate-job`, `mutbox`, worker install | `test_mutate_job`, `test_mutate_job_integration`, `test_mutbox`, `test_mutbox_health`, `test_mutbox_health_integration`, `test_mutbox_worker_install` |
-| `bugbait scan`, `revert`, `prove` | `test_scan`, `test_revert`, `test_prove`, `test_prove_integration` |
-| the stop hook | `test_stop_hook`, `test_stop_hook_integration`, `test_stop_hook_js` |
+| `mutate-job`, `mutbox`, worker install | `test_mutate_job`, `test_mutate_job_integration`, `test_mutate_job_stats`, `test_mutbox`, `test_mutbox_modules`, `test_mutbox_health`, `test_mutbox_health_integration`, `test_mutbox_worker_install` |
+| `bugbait scan`, `revert`, `prove` | `test_scan`, `test_revert`, `test_revert_integration`, `test_prove`, `test_prove_integration` |
+| the stop hook | `test_stop_hook`, `test_stop_hook_integration`, `test_stop_hook_js`, `test_stop_hook_js_real` (skipped until `npm ci --ignore-scripts` in `tests/js-runners`) |
 | the benchmarks (QuixBugs, real bugs) | `test_benchmark`, `test_quixbugs`, `test_quixbugs_integration`, `test_realbugs` |
 | packaging | `test_packaging` |
 

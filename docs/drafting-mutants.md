@@ -105,6 +105,9 @@ a batch, 1 when no entry survived the check (an older file at `--out` is left al
 
 **The diff, up to 60000 characters, leaves your machine for the server you name.** Use a local server for private code.
 
+On TypeScript files it also drafts four operators by rule, with no model (`?.`, `??`, a dropped `await`, a removed narrowing
+check). They share `--max` with the model: see [the TypeScript operators](typescript-operators.md).
+
 ### Pick a model, one of three ways
 
 The first match wins: `--ask-cmd`, then `--url`/`--model`, then `BUGBAIT_ASK_CMD`, then `BUGBAIT_MODEL_URL`/`BUGBAIT_MODEL`.

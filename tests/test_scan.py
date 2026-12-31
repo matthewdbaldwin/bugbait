@@ -1,6 +1,7 @@
 """`bugbait scan -- CMD`: mutation-test every Python source file in a repo, record what was judged, and on the next run
 judge only the files whose inputs changed."""
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, runpy, shutil, signal, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # git_scrub, beside this file
 import git_scrub  # noqa: E402
 git_scrub.scrub()
@@ -15,6 +16,9 @@ TESTS = ("import unittest, calc, text\n\n\nclass T(unittest.TestCase):\n    def 
 
 class Scan(unittest.TestCase):
     def setUp(self):
+        box_off = mock.patch.dict(os.environ, {"MUTATE_JOB_MUTBOX": "off"})   # scan goes to the mutation box by default: no test reaches one
+        box_off.start()
+        self.addCleanup(box_off.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
@@ -59,6 +63,13 @@ class Scan(unittest.TestCase):
 
     def judged(self, out):
         return sorted(f["file"] for f in out["files"] if f["status"] == "judged")
+
+    def test_cdpath_does_not_take_the_baseline_to_another_folder(self):
+        decoy = os.path.join(self.tmp, "decoy")
+        os.makedirs(os.path.join(decoy, "web"))
+        os.makedirs(os.path.join(self.repo, "web"))
+        r = self.scan(script="cd web && cd .. && python3 -m unittest -q", env={"CDPATH": decoy})
+        self.assertEqual(self.judged(self.result(r)), ["calc.py", "text.py"], r.stdout + r.stderr)
 
     def test_the_first_run_judges_every_source_file_and_not_tests_or_other_files(self):
         r = self.scan()
@@ -342,6 +353,291 @@ class Scan(unittest.TestCase):
             r = subprocess.run([sys.executable, BUGBAIT, "scan", "--", "true"], cwd=d, capture_output=True, text=True,
                                env={**os.environ, "GIT_CEILING_DIRECTORIES": os.path.dirname(d)})
             self.assertEqual(r.returncode, 2)
+
+
+FAKE_BOX = """#!/usr/bin/env python3
+# stands in for `mutbox run`: logs the call, then answers as the box would (FAKE_BOX_SAYS: exit 2 before any verdict)
+import json, os, subprocess, sys, time
+args = sys.argv[1:]
+cut = args.index("--")
+batch = args[cut - 1]
+with open(os.environ["FAKE_BOX_LOG"], "a") as fh:
+    fh.write(json.dumps({"cwd": os.getcwd(), "args": args, "files": sorted({e["file"] for e in json.load(open(batch))})}) + "\\n")
+if os.environ.get("FAKE_BOX_HANGS"):
+    with open(os.environ["FAKE_BOX_HANGS"], "w") as fh:
+        fh.write(str(os.getpid()))
+    time.sleep(60)
+if os.environ.get("FAKE_BOX_SAYS"):
+    print(os.environ.get("FAKE_BOX_STDOUT", ""), end="")
+    sys.exit(print(os.environ["FAKE_BOX_SAYS"], file=sys.stderr) or int(os.environ.get("FAKE_BOX_EXIT", "2")))
+sys.exit(subprocess.run([sys.executable, os.environ["FAKE_BOX_MUTATE"], "--timeout", args[2], "--batch", batch, "--", *args[cut + 1:]]).returncode)
+"""
+
+
+class ScanOnTheBox(unittest.TestCase):
+    """scan's batches go to the mutation box unless told to stay local."""
+    setUp, git, write, runs, scan, result, judged = (Scan.setUp, Scan.git, Scan.write, Scan.runs, Scan.scan, Scan.result, Scan.judged)
+
+    def box(self, *args, says=None, extra=None, **kw):
+        fake = os.path.join(self.tmp, "mutbox")
+        with open(fake, "w") as fh:
+            fh.write(FAKE_BOX)
+        os.chmod(fake, 0o755)
+        self.boxlog = os.path.join(self.tmp, "box.log")
+        env = {"MUTATE_JOB_MUTBOX": fake, "MUTBOX_TRANSPORT": "fake", "MUTBOX_ALLOW_OTHER_HOME": "1", "FAKE_BOX_LOG": self.boxlog,
+               "FAKE_BOX_MUTATE": os.path.join(ROOT, "bin", "mutate")}
+        if says:
+            env["FAKE_BOX_SAYS"] = says
+        env.update(extra or {})
+        return self.scan(*args, env=env, **kw)
+
+    def calls(self):
+        try:
+            with open(self.boxlog) as fh:
+                return [json.loads(line) for line in fh]
+        except OSError:
+            return []
+
+    def test_each_file_s_batch_goes_to_the_box_with_paths_from_the_git_top(self):
+        r = self.box()
+        out = self.result(r)
+        self.assertEqual(self.judged(out), ["calc.py", "text.py"], r.stdout + r.stderr)
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["mutbox", "mutbox"])
+        self.assertEqual([c["files"] for c in self.calls()], [["calc.py"], ["text.py"]])
+        self.assertEqual({c["cwd"] for c in self.calls()}, {os.path.realpath(self.repo)})
+        self.assertEqual(self.calls()[0]["args"][:3], ["run", "--timeout", "60"])
+        self.assertNotIn("boxNote", out)
+        self.assertEqual(out["caught"] + out["survived"], out["mutants"])
+
+    def test_a_survivor_from_the_box_is_named_as_one_from_here_is(self):
+        self.write("test_calc.py", "import unittest, calc, text\n\n\nclass T(unittest.TestCase):\n    def test_nothing(self):\n        pass\n")
+        out = self.result(self.box())
+        here = self.result(self.scan("--local", "--fresh"))
+        self.assertGreater(out["survived"], 0)
+        self.assertEqual(out["survivors"], here["survivors"])
+
+    def test_local_stays_off_the_box(self):
+        out = self.result(self.box("--local"))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["local", "local"])
+
+    def test_a_box_that_runs_nothing_is_left_after_one_try_and_the_files_are_judged_here(self):
+        r = self.box(says="mutbox: could not reach a free box: `fake` busy")
+        out = self.result(r)
+        self.assertEqual(self.judged(out), ["calc.py", "text.py"], r.stdout + r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["local", "local"])
+        self.assertIn("could not reach a free box", out["boxNote"])
+        self.assertIn("running on this machine", r.stderr)
+        self.assertEqual(out["problems"], [])
+
+    def test_from_a_folder_below_the_top_the_command_runs_there_on_the_box_too(self):
+        os.makedirs(os.path.join(self.repo, "sub"))
+        self.write("sub/mod.py", CALC)
+        self.write("sub/test_mod.py", "import unittest, mod\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(mod.add(2, 3), 5)\n")
+        r = self.box("mod.py", cwd=os.path.join(self.repo, "sub"))
+        out = self.result(r)
+        self.assertEqual([(f["file"], f["ranOn"]) for f in out["files"]], [("sub/mod.py", "mutbox")], r.stdout + r.stderr)
+        self.assertEqual([c["files"] for c in self.calls()], [["sub/mod.py"]])
+        self.assertGreater(out["caught"], 0)
+        self.assertEqual(out["problems"], [])
+
+    def test_a_box_that_drops_after_the_job_started_is_a_problem_and_is_not_rerun_here(self):
+        said = "mutbox: ran on fake\nmutbox: `fake` ended with 255 after its job started; not re-running it on another box"
+        r = self.box(says=said)
+        out = self.result(r)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual([(f["status"], f["ranOn"]) for f in out["files"]], [("problem", "mutbox")] * 2)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertIn("after its job started", out["problems"][0])
+        self.assertEqual(self.result(self.scan("--local"))["skipped"], 0, "a dropped file was recorded")
+
+    def extra(self, **entry):
+        path = os.path.join(self.tmp, "extra.json")
+        with open(path, "w") as fh:
+            json.dump([{**entry, "file": os.path.join(self.repo, entry["file"])}], fh)
+        return path
+
+    def test_a_file_the_box_is_not_sent_is_judged_here_and_the_rest_stay_on_the_box(self):
+        self.write(".gitignore", "secret.py\n")
+        self.write("secret.py", "def one():\n    return 1\n")
+        r = self.box("--extra", self.extra(file="secret.py", old="return 1", new="return 2"))
+        out = self.result(r)
+        self.assertEqual({f["file"]: f["ranOn"] for f in out["files"]},
+                         {"calc.py": "mutbox", "secret.py": "local", "text.py": "mutbox"}, r.stdout + r.stderr)
+        self.assertEqual(out["problems"], [])
+        self.assertIn("secret.py: the box is not sent this file", r.stderr)
+
+    def test_an_entry_s_own_command_from_a_folder_below_the_top_runs_there_on_the_box(self):
+        self.write("sub/mod.py", CALC)
+        self.write("sub/test_mod.py", "import unittest, mod\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(mod.add(2, 3), 5)\n")
+        # a change no test can see: it survives only when the command really runs (in the wrong folder it fails, which reads as caught)
+        extra = self.extra(file="sub/mod.py", old="a + b", new="b + a", cmd="python3 -m unittest -q test_mod")
+        r = self.box("mod.py", "--extra", extra, cwd=os.path.join(self.repo, "sub"))
+        out = self.result(r)
+        self.assertEqual(out["problems"], [], r.stdout + r.stderr)
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["mutbox"])
+        self.assertEqual([("b + a" in x["line"]) for x in out["survivors"]].count(True), 1, out["survivors"])
+
+    def test_a_longer_timeout_reaches_the_box(self):
+        self.box("--timeout", "120")
+        self.assertEqual(self.calls()[0]["args"][:3], ["run", "--timeout", "120"])
+
+    def test_a_box_whose_baseline_times_out_leaves_the_files_to_be_judged_here(self):
+        out = self.result(self.box(says="mutate: the baseline timed out", extra={"FAKE_BOX_EXIT": "9"}))
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["local", "local"])
+        self.assertEqual(out["problems"], [])
+
+    def test_a_scan_told_to_use_a_test_stand_in_for_mutate_stays_off_the_box(self):
+        out = self.result(self.box(extra={"BUGBAIT_SCAN_MUTATE": f"{sys.executable} {os.path.join(ROOT, 'bin', 'mutate')}"}))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["local", "local"])
+
+    def test_why_a_scan_stays_here_is_said(self):
+        r = self.box(extra={"MUTATE_JOB_MUTBOX": os.path.join(self.tmp, "absent")})
+        self.assertIn("running on this machine: no mutbox at", r.stderr)
+        self.assertNotIn("running on this machine", self.box("--fresh", extra={"MUTATE_JOB_MUTBOX": "off"}).stderr)
+
+    def test_an_untracked_env_file_is_judged_here(self):
+        self.write("local.env", "MODE=on\n")
+        out = self.result(self.box("--extra", self.extra(file="local.env", old="on", new="off")))
+        self.assertEqual({f["file"]: f["ranOn"] for f in out["files"]}["local.env"], "local", out)
+
+    def test_a_box_that_exits_2_with_verdicts_keeps_them_and_is_not_rerun_here(self):
+        said = "1/1 UNRESOLVED calc.py: x\n0 caught, 0 survived, 0 not run, 1 unresolved\n"
+        out = self.result(self.box(says="mutate: one unresolved", extra={"FAKE_BOX_STDOUT": said}))
+        self.assertEqual([(f["status"], f["ranOn"]) for f in out["files"]], [("problem", "mutbox")] * 2)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertNotIn("boxNote", out)
+
+    def on_box(self, run_with_cap, entries=1):
+        """scan's _on_box for calc.py, in this process, with RUN_WITH_CAP standing in for the box run; mutate-job's names."""
+        bugbait = runpy.run_path(BUGBAIT)
+        job = runpy.run_path(os.path.join(ROOT, "bin", "mutate-job"))
+        job["run_with_cap"] = run_with_cap
+        here = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, here)
+        bugbait["_on_box"](job, [{"old": "a + b", "new": "a - b"}] * entries, os.path.join(self.repo, "calc.py"), ["true"], 60)
+        return job
+
+    def test_the_signal_handlers_are_put_back_after_the_box_run_and_an_ignored_one_stays_ignored(self):
+        def sentinel(*_):
+            pass
+        for sig, handler in ((signal.SIGTERM, sentinel), (signal.SIGHUP, signal.SIG_IGN)):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, handler))
+        during = {}
+        def run(*a):
+            during.update({s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)})
+            return None, True
+        self.on_box(run)
+        self.assertIsNot(during[signal.SIGTERM], sentinel)
+        self.assertEqual(during[signal.SIGHUP], signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGTERM), sentinel)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+    def test_after_the_first_stop_signal_of_a_box_run_both_are_ignored(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, signal.SIG_DFL))
+        during = []
+        def run(*a):
+            with self.assertRaises(SystemExit) as left:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            during.extend([left.exception.code, signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)])
+            return None, True
+        self.on_box(run)
+        self.assertEqual(during, [128 + signal.SIGTERM, signal.SIG_IGN, signal.SIG_IGN])
+
+    def test_the_box_run_s_cap_covers_every_entry_and_not_one(self):
+        for said in (None, "not a number"):
+            caps = []
+            with self.subTest(MUTATE_JOB_CAP=said), mock.patch.dict(os.environ):
+                os.environ.pop("MUTATE_JOB_CAP", None)
+                if said:
+                    os.environ["MUTATE_JOB_CAP"] = said
+                job = self.on_box(lambda argv, cwd, env, out, err, cap, *a: (caps.append(cap), (None, True))[1], entries=5)
+                self.assertEqual(caps, [job["default_job_cap"](5, 60)])
+                self.assertGreater(caps[0], 60)
+
+    def test_a_scan_sent_sigterm_or_sighup_stops_its_box_run(self):
+        self.box("--local")       # writes the stand-in box
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                hung = os.path.join(self.tmp, f"hung-{sig.name}.pid")
+                env = {**os.environ, "MUTATE_JOB_MUTBOX": os.path.join(self.tmp, "mutbox"), "MUTBOX_TRANSPORT": "fake",
+                       "MUTBOX_ALLOW_OTHER_HOME": "1", "FAKE_BOX_LOG": self.boxlog, "FAKE_BOX_HANGS": hung,
+                       "PYTHONDONTWRITEBYTECODE": "1"}
+                p = subprocess.Popen([sys.executable, BUGBAIT, "scan", "--json", "--fresh", "--cache", self.cache, "--",
+                                      "python3", "-m", "unittest", "-q"], cwd=self.repo, env=env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(p.kill)
+                end = time.monotonic() + 60
+                while not (os.path.exists(hung) and os.path.getsize(hung)):
+                    self.assertLess(time.monotonic(), end, "the box run never started")
+                    time.sleep(0.05)
+                p.send_signal(sig)
+                self.assertEqual(p.wait(timeout=30), 128 + sig)
+                with open(hung) as fh:
+                    pid = int(fh.read())
+                gone = self.gone(pid)
+                if not gone:
+                    os.kill(pid, signal.SIGKILL)      # the stand-in's own process: leave nothing behind
+                self.assertTrue(gone)
+
+    def gone(self, pid):
+        for _ in range(100):
+            try:
+                with open(f"/proc/{pid}/stat") as fh:
+                    if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            except OSError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_box_that_never_answers_is_stopped_at_the_cap_and_the_files_are_judged_here(self):
+        hung = os.path.join(self.tmp, "hung.pid")
+        t0 = time.monotonic()
+        r = self.box(extra={"FAKE_BOX_HANGS": hung, "MUTATE_JOB_CAP": "2"})
+        out = self.result(r)
+        self.assertLess(time.monotonic() - t0, 40)
+        self.assertEqual(self.judged(out), ["calc.py", "text.py"], r.stdout + r.stderr)
+        self.assertEqual([f["ranOn"] for f in out["files"]], ["local", "local"])
+        self.assertEqual(out["boxNote"], "the box did not finish in 2 s; its run was stopped")
+        self.assertEqual(len(self.calls()), 1)
+        with open(hung) as fh:
+            self.assertTrue(self.gone(int(fh.read())))
+
+    def test_an_interrupted_scan_stops_its_box_run(self):
+        hung = os.path.join(self.tmp, "hung.pid")
+        real = subprocess.run
+
+        def interrupt(argv, **kw):
+            if argv[0] != sys.executable:
+                return real(argv, **kw)
+            p = subprocess.Popen(argv, cwd=kw["cwd"], env=kw["env"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.default_int_handler))
+            try:
+                for _ in range(600):
+                    if os.path.exists(hung) and os.path.getsize(hung):
+                        break
+                    time.sleep(0.05)
+                p.send_signal(signal.SIGINT)
+                p.wait(timeout=30)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            return p
+
+        with mock.patch.object(subprocess, "run", interrupt):
+            self.box(extra={"FAKE_BOX_HANGS": hung})
+        with open(hung) as fh:
+            pid = int(fh.read())
+        stopped = self.gone(pid)
+        if not stopped:
+            os.kill(pid, signal.SIGKILL)
+        self.assertTrue(stopped)
 
 
 if __name__ == "__main__":

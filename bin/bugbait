@@ -28,8 +28,8 @@ Limits: other ignored files (node_modules, build output) are linked into the cop
 built files needs to build them itself; a CMD or an installed package that points back at your tree by absolute
 path tests the new source, not the old. A change to a submodule is refused.
 """
-import contextlib, importlib.machinery, importlib.util, io, json, os, tempfile, re, shutil, signal, sys
-import fnmatch, hashlib, math, subprocess, time
+import contextlib, functools, importlib.machinery, importlib.util, io, json, os, tempfile, re, shutil, signal, sys
+import fnmatch, hashlib, math, runpy, shlex, subprocess, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))   # a checkout: the repo root, for bugbait/
 
 PROVE_DOC = """
@@ -50,7 +50,8 @@ last argument of CMD. FILE is put back byte for byte afterwards, on an error, a 
 
 --json prints one line instead, for the six outcomes above: {"proven", "outcome", "exit", "reason", "file", "warnings"}.
 Usage errors, a crash and a restore failure print text on stderr and no JSON. --timeout SECS limits each run, and kills the
-whole process group; without it a signal still restores FILE but the test's child may keep running, so pass --timeout.
+whole process group. A stop signal restores FILE and ends CMD with what it started, except, with --timeout, a process that
+starts a session of its own (mutate --help names the other exception, and what becomes of Ctrl-C and /dev/tty).
 A PROVEN whose mutant run says it failed to load (SyntaxError, ImportError, ...) prints `WARN: mutant fails to load` (and
 lists it under "warnings"): the test failed, but perhaps not on an assertion. The exit stays 0.
 
@@ -88,6 +89,7 @@ class Stop(Exception):
     """Nothing could be tested; the message says why (exit 2)."""
 
 
+@functools.cache      # one module: the signal handler must see the commands the run started
 def _load_mutate():
     """bin/mutate beside this file, as a module: it has the tree snapshot and the throwaway copy."""
     sys.dont_write_bytecode = True
@@ -149,6 +151,16 @@ def run_in_copy(m, top, rev, here, cmd, prepare=None):
     if res.returncode in m.CANNOT_RUN:
         raise Stop(f"CMD could not run (exit {res.returncode}): {res.stdout.strip()[-300:]}")
     return res
+
+
+def _leave_on(code):
+    """A stop-signal handler that leaves through the finally blocks, exiting with code(signal). Later stop signals are
+    ignored: one that arrived during that cleanup would cut it short."""
+    def leave(signum, _frame):
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        sys.exit(code(signum))
+    return leave
 
 
 def revert(base, is_test, cmd, link_env):
@@ -327,6 +339,12 @@ records are still written). A file whose run did not finish cleanly (a mutant no
 bytes changed during the scan is not recorded. Leave unparseable files and
 untracked trees git does not ignore (a venv, a build directory) out with --exclude GLOB.
 
+Each file's batch runs on the mutation box (`mutbox run`, always on a copy of the tree, the timeout at least 60 s) when
+`mutate-job where` says a batch from here would; --local, or MUTATE_JOB_MUTBOX=off, keeps the scan on this machine. A box that
+judges nothing (unreachable, busy, the tests red there: it sees only PATH and LANG) is said on stderr and in "boxNote", and the
+rest of the scan runs here. The box keeps no per-mutant cache; the per-file records are written either way. --json names each
+judged file's "ranOn". The baseline always runs here.
+
 BUGBAIT_SCAN_MUTATE="CMD ARGS" runs another program in place of bin/mutate (for tests only); scan says so on stderr when it is set.
 
 Output: one line per file ("FILE: judged N mutants: X caught, Y survived" or "FILE: unchanged (recorded ...)"), each survivor
@@ -340,6 +358,7 @@ Exit 0 every mutant caught, 1 a survivor, 2 a problem (a red baseline, a file th
 """
 SCAN_USAGE = "bugbait: usage: bugbait scan [OPTIONS] [PATH...] -- CMD...   (bugbait --help)\n"
 SCAN_VERSION = "1"      # bump when what a record means changes
+BOX_MIN_TIMEOUT = 60      # seconds a mutant on the mutation box, which is not the machine the baseline was timed on
 
 
 def _tool_id(m):
@@ -425,6 +444,7 @@ def scan_main(argv):
     from bugbait import generate
     cut = argv.index("--") if "--" in argv else len(argv)
     head, cmd = argv[:cut], argv[cut + 1:]
+    os.environ.pop("CDPATH", None)     # as mutate does for a CMD: the baseline must run where the mutants will
     ap = argparse.ArgumentParser(prog="bugbait scan", add_help=False)
     ap.add_argument("paths", nargs="*")
     ap.add_argument("--json", action="store_true")
@@ -436,6 +456,7 @@ def scan_main(argv):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--timeout", type=int)
     ap.add_argument("--isolate", action="store_true")
+    ap.add_argument("--local", action="store_true")
     try:
         args = ap.parse_args(head)
     except SystemExit:
@@ -510,8 +531,79 @@ def scan_main(argv):
             shutil.rmtree(fresh, ignore_errors=True)
 
 
+def _box_for_scan(args):
+    """mutate-job's names when this scan's batches go to the mutation box, else None. The rule is mutate-job's own (`where`), so
+    MUTATE_JOB_MUTBOX=off keeps a scan here too; any other reason to stay is said on stderr."""
+    if args.local or os.environ.get("BUGBAIT_SCAN_MUTATE"):
+        return None
+    job = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "mutate-job"))
+    answer = job["where"](os.getcwd())
+    if answer["runsOn"] == "mutbox":
+        return job
+    if job["MUTBOX"] != "off":
+        sys.stderr.write(f"bugbait: scan: running on this machine: {answer['why']}\n")
+    return None
+
+
+def _sent_to_box(full):
+    """True when the box is sent FULL: mutbox's own file list, which leaves out ignored files and untracked env files."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True).stdout.strip()
+    return os.path.relpath(os.path.realpath(full), top) in runpy.run_path(os.path.join(here, "mutbox"))["tree_files"](top, False)
+
+
+def _on_box(job, entries, full, cmd, limit):
+    """One file's batch on the mutation box: (the finished run, its lines naming the file as the entries here do, "") or
+    (None, the box's words) when nothing was judged there. A run past the batch's job cap (mutate-job's: MUTATE_JOB_CAP, else its
+    default for these entries) is stopped, and counts as nothing judged."""
+    top, sub = job["below_top"](os.getcwd())
+    rel = os.path.relpath(os.path.realpath(full), top)
+    batch_entries = []
+    for e in entries:
+        e = {**e, "file": rel}
+        if sub and isinstance(e.get("cmd"), str):
+            e["cmd"] = f"cd -- {shlex.quote(sub)} && {e['cmd']}"
+        batch_entries.append(e)
+    with tempfile.TemporaryDirectory(prefix="bugbait-scan-") as d:
+        batch = os.path.join(d, "batch.json")
+        with open(batch, "w") as fh:
+            json.dump(batch_entries, fh)
+        each = max(BOX_MIN_TIMEOUT, limit)
+        argv = [job["MUTBOX"], "run", "--timeout", str(each), batch, "--",
+                *(["sh", "-c", job["LIFTED_CMD"], sub, *cmd] if sub else cmd)]
+        try:
+            cap = float(os.environ["MUTATE_JOB_CAP"])
+        except (KeyError, ValueError):
+            cap = job["default_job_cap"](len(entries), each)
+        said = [os.path.join(d, "out"), os.path.join(d, "err")]
+        # the box run has its own session, so a signal to scan never reaches it: leave through run_with_cap's finally, which
+        # stops it. Only here: the same exit during a local batch would kill mutate before it put its file back
+        before = {s: signal.signal(s, _leave_on(lambda n: 128 + n))
+                  for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
+        try:
+            code, stopped = job["run_with_cap"](argv, top, os.environ.copy(), *said, cap, [], job["kill_grace"]())
+        finally:
+            for s, handler in before.items():
+                signal.signal(s, handler)
+        if stopped:
+            return None, f"the box did not finish in {cap:g} s; its run was stopped"
+        texts = []
+        for path in said:
+            with open(path, errors="replace") as fh:
+                texts.append(fh.read())
+        run = subprocess.CompletedProcess(argv, code, *texts)
+    run.stderr = job["_RAN_ON"].sub("", run.stderr)
+    dropped = "after its job started" in run.stderr      # mutbox's words for a box lost partway: the file's problem, never rerun here
+    if run.returncode in (2, job["MUTATE_BASELINE_TIMEOUT"]) and not job["parse_summary"](run.stdout) and not dropped:
+        return None, job["tail"](run.stderr.strip() or run.stdout.strip() or f"mutbox exit {run.returncode}", 300)
+    run.stdout = "\n".join(line.replace(f" {rel}:", f" {full}:", 1) for line in run.stdout.splitlines())
+    return run, ""
+
+
 def _judge(args, plan, out, say, cmd, limit, env, generate, started):
     here = os.path.dirname(os.path.realpath(__file__))
+    box, asked = None, False
     mutate = os.environ.get("BUGBAIT_SCAN_MUTATE", "").split() or [sys.executable, os.path.join(here, "mutate")]
     if os.environ.get("BUGBAIT_SCAN_MUTATE"):
         sys.stderr.write("bugbait: BUGBAIT_SCAN_MUTATE is set (tests only): running it in place of bin/mutate\n")
@@ -534,15 +626,27 @@ def _judge(args, plan, out, say, cmd, limit, env, generate, started):
                 _write_json(record, {k: item[k] for k in ("mutants", "caught", "survived", "survivors")})
                 say(f"{rel}: no mutants")
                 out["files"].append(item); continue
-            with tempfile.TemporaryDirectory(prefix="bugbait-scan-") as d:
-                batch = os.path.join(d, "batch.json")
-                with open(batch, "w") as fh:
-                    json.dump([{**e, "file": full} for e in entries], fh)
-                t0 = time.monotonic()
-                run = subprocess.run([*mutate, "--timeout", str(limit),
-                                      *(["--isolate"] if args.isolate else []), "--batch", batch, "--", *cmd],
-                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
-                item["seconds"] = round(time.monotonic() - t0, 2)
+            t0 = time.monotonic()
+            if not asked:
+                box, asked = _box_for_scan(args), True
+            run, send = None, bool(box) and _sent_to_box(full)
+            if box and not send:
+                sys.stderr.write(f"bugbait: scan: {rel}: the box is not sent this file; judged here\n")
+            if send:
+                run, why = _on_box(box, [{**e, "file": full} for e in entries], full, cmd, limit)
+                if run is None:      # nothing was judged there: the rest of this scan stays here
+                    box, out["boxNote"] = None, why
+                    sys.stderr.write(f"bugbait: scan: running on this machine: {why}\n")
+            item["ranOn"] = "mutbox" if run else "local"
+            if run is None:
+                with tempfile.TemporaryDirectory(prefix="bugbait-scan-") as d:
+                    batch = os.path.join(d, "batch.json")
+                    with open(batch, "w") as fh:
+                        json.dump([{**e, "file": full} for e in entries], fh)
+                    run = subprocess.run([*mutate, "--timeout", str(limit),
+                                          *(["--isolate"] if args.isolate else []), "--batch", batch, "--", *cmd],
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+            item["seconds"] = round(time.monotonic() - t0, 2)
             verdicts = [g.groups() for g in map(_LINE.match, run.stdout.splitlines()) if g]
             clean = run.returncode in (0, 1) and len(verdicts) == len(entries) and all(k in ("CAUGHT", "SURVIVED", "NO-COVERAGE") for k, _ in verdicts)
             item["mutants"] = sum(1 for k, _ in verdicts if k in ("CAUGHT", "SURVIVED", "NO-COVERAGE"))
@@ -613,8 +717,8 @@ def main(argv):
         sys.stderr.write(USAGE); return 2
     try:
         is_test = re.compile(tests).search
-        for sig in (signal.SIGTERM, signal.SIGHUP):       # leave through the finally blocks, which remove the copy
-            signal.signal(sig, lambda *_: sys.exit(130))
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):      # mutate's handler exits 130, and waits for the copy's removal
+            signal.signal(sig, _load_mutate()._on_signal)
         return revert(head[1], is_test, cmd, link_env)
     except Stop as e:
         sys.stderr.write(f"bugbait: {e}\n")

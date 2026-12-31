@@ -11,6 +11,8 @@ import io
 import json
 import math
 import os
+import runpy
+import shlex
 import shutil
 import signal
 import socket
@@ -297,6 +299,57 @@ class Gate(Base):
         real = os.path.join(self.repo, "code.txt")
         r = self.job("gate", b, "--cmd", f"grep -q alpha code.txt && echo drift >> {real}")
         self.assertEqual((r.returncode, self.last_json(r)["survived"]), (3, 1))
+
+    def test_restored_is_false_when_an_already_uncommitted_file_changed_during_the_run(self):
+        # `git status` says " M" before and after: only the content shows it
+        self.write("code.txt", "alpha\nbeta\nuncommitted\n")
+        b = self.batch([self.mut("m1", "alpha", "ALPHA")])
+        real = os.path.join(self.repo, "code.txt")
+        r = self.job("gate", b, "--cmd", f"grep -q alpha code.txt && echo drift >> {real}")
+        j = self.last_json(r)
+        self.assertEqual((r.returncode, j["exit"], j["restored"]), (3, 3, False), r.stdout)
+
+    def test_restored_is_false_when_a_file_was_removed_or_became_a_link_during_the_run(self):
+        real = os.path.join(self.repo, "code.txt")
+        twin = os.path.join(self.tmp.name, "twin")
+        for change in (f"rm -f {real}", f"cp {real} {twin} 2>/dev/null; ln -sf {twin} {real}", f"rm -f {real}; mkfifo {real}"):
+            with self.subTest(change=change):
+                if os.path.lexists(real):
+                    os.remove(real)
+                self.write("code.txt", "alpha\nbeta\n")
+                b = self.batch([self.mut("m1", "alpha", "ALPHA")])
+                # --timeout: no baseline here, whose own link check would end the job first
+                # timeout: a job that opens the pipe to hash it never ends
+                r = self.job("gate", b, "--timeout", "30", "--cmd", f"grep -q alpha code.txt; s=$?; {change}; exit $s", timeout=30)
+                self.assertIs(self.last_json(r)["restored"], False, r.stdout)
+
+    def test_restored_is_false_when_a_change_was_left_staged_and_the_file_put_back(self):
+        # `git status` says "MM": the file holds what it held, the next commit would not
+        real = os.path.join(self.repo, "code.txt")
+        kept = os.path.join(self.tmp.name, "kept")
+        git = shlex.join(["git", "-C", self.repo])
+        b = self.batch([self.mut("m1", "alpha", "ALPHA")])
+        r = self.job("gate", b, "--cmd", f"grep -q alpha code.txt; s=$?; cp {real} {kept}; echo drift >> {real}; "
+                                         f"{git} add code.txt; cp {kept} {real}; exit $s")
+        self.assertEqual(self.content(), "alpha\nbeta\n")
+        j = self.last_json(r)
+        self.assertEqual((r.returncode, j["exit"], j["restored"]), (3, 3, False), r.stdout)
+
+    def test_restored_is_true_when_the_index_still_holds_what_it_held_or_what_the_file_holds(self):
+        stage = shlex.join(["git", "-C", self.repo, "add", "code.txt"])
+        for name, command in (("left unstaged", "true"), ("staged during the run", stage)):
+            with self.subTest(name):
+                self.write("code.txt", f"alpha\nbeta\n{name}\n")
+                b = self.batch([self.mut("m1", "alpha", "ALPHA")])
+                r = self.job("gate", b, "--cmd", f"{command}; grep -q alpha code.txt")
+                self.assertIs(self.last_json(r)["restored"], True, r.stdout)
+
+    def test_restored_is_false_when_the_mode_of_a_file_changed_during_the_run(self):
+        real = os.path.join(self.repo, "code.txt")
+        b = self.batch([self.mut("m1", "alpha", "ALPHA")])
+        r = self.job("gate", b, "--cmd", f"grep -q alpha code.txt && chmod +x {real}")
+        j = self.last_json(r)
+        self.assertEqual((r.returncode, j["exit"], j["restored"]), (3, 3, False), r.stdout)
 
     def test_a_relative_batch_path_is_resolved_where_the_command_was_typed(self):
         self.batch([self.mut("m1", "alpha", "ALPHA")])
@@ -1249,9 +1302,13 @@ class HolderPure(unittest.TestCase):
             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
             "print(os.getpid(), flush=True)\n"
             "if os.environ.get('HOLD_THEN_EXIT'):\n"
-            "    kid = os.fork()\n"
-            "    if kid:\n"
+            "    for n in range(int(os.environ['HOLD_THEN_EXIT'])):\n"
+            "        time.sleep(0.05 * n)\n"      # start times count in 10 ms ticks: each child needs its own
+            "        kid = os.fork()\n"
+            "        if not kid:\n"
+            "            break\n"
             "        print(kid, flush=True)\n"
+            "    else:\n"
             "        os._exit(0)\n"
             "time.sleep(60)\n")
 
@@ -1263,14 +1320,212 @@ class HolderPure(unittest.TestCase):
         self.addCleanup(p.kill)
         return p, int(p.stdout.readline())
 
-    def test_a_holder_that_exited_while_being_read_is_still_named_by_pid(self):
-        # The locker exits but its child keeps the open file, so /proc/locks still names the dead locker's pid.
-        p, pid = self.holder([sys.executable, "-c", self.HOLD], HOLD_THEN_EXIT="1")
-        kid = int(p.stdout.readline())
-        self.addCleanup(os.kill, kid, signal.SIGKILL)
+    def locker_that_exited(self, heirs=1):
+        """(dead locker's pid, its live children's pids, oldest first): they keep the open file, so /proc/locks still names
+        the dead locker."""
+        p, pid = self.holder([sys.executable, "-c", self.HOLD], HOLD_THEN_EXIT=str(heirs))
+        kids = []
+        for _ in range(heirs):
+            kids.append(int(p.stdout.readline()))
+            self.addCleanup(os.kill, kids[-1], signal.SIGKILL)
         p.wait()
         self.assertIsNone(self.m.proc_age(pid))
-        self.assertEqual(self.m.describe_holder(self.path), f"a process (pid {pid})")
+        return (pid, *kids)
+
+    def test_a_locker_that_exited_is_replaced_by_the_process_that_still_holds_the_file(self):
+        _, kid = self.locker_that_exited()
+        with open(self.path):      # open but not locked, as a waiter has it: not a holder
+            said = self.m.describe_holder(self.path)
+        self.assertTrue(said.startswith(f"{os.path.basename(sys.executable)} (pid {kid}, in "), said)
+        self.assertIn(f", cmd: {os.path.basename(sys.executable)} ...)", said)
+        self.assertNotIn("fcntl", said)
+
+    def test_a_locker_that_exited_with_no_readable_heir_is_still_named_by_pid(self):
+        pid, _ = self.locker_that_exited()
+        # a stand-in table: in a child PID namespace (WSL) /proc/locks drops the line of a locker that has exited
+        with self.locks_naming(pid), unittest.mock.patch.object(self.m, "heir_pid", return_value=None):
+            self.assertEqual(self.m.describe_holder(self.path), f"a process (pid {pid})")
+
+    def test_with_no_line_in_proc_locks_the_process_that_holds_the_file_is_named(self):
+        _, kid = self.locker_that_exited()
+        with self.locks_naming(None):
+            said = self.m.describe_holder(self.path)
+        self.assertTrue(said.startswith(f"{os.path.basename(sys.executable)} (pid {kid}, in "), said)
+
+    def test_with_no_line_in_proc_locks_a_holder_is_named_though_a_gate_job_waits(self):
+        _, kid = self.locker_that_exited()
+        with self.locks_naming(None), unittest.mock.patch.object(self.m, "gate_waiting", return_value=True):
+            said = self.m.describe_holder(self.path)
+        self.assertIn(f"(pid {kid}, in ", said)
+
+    def test_with_no_line_in_proc_locks_no_holder_and_a_gate_job_waiting_nobody_holds_it(self):
+        with open(self.path), self.locks_naming(None), unittest.mock.patch.object(self.m, "gate_waiting", return_value=True):
+            self.assertEqual(self.m.describe_holder(self.path), "nobody: a gate job is waiting for it and goes first")
+
+    def test_with_no_line_in_proc_locks_and_no_holder_the_holder_is_unknown(self):
+        with open(self.path), self.locks_naming(None):      # open but not locked
+            self.assertEqual(self.m.describe_holder(self.path), "an unknown process (/proc/locks names no holder)")
+
+    def test_a_command_line_echoes_no_argument_outside_the_allowlist(self):
+        secret = "hunter2"
+        for argv in (["env", f"API_TOKEN={secret}", "npm", "ci"],
+                     ["mysql", f"-p{secret}"],
+                     ["sshpass", f"-p{secret}", "ssh", "host"],
+                     ["curl", "--user", f"me:{secret}", "https://x.test"],
+                     ["curl", f"-ume:{secret}"],
+                     ["bash", "-c", f"cd /x&&TOOL_PIN={secret};run"],
+                     ["bash", "-c", f"echo {secret}|sudo -S true"],
+                     ["sh", "-ec", f"./deploy.sh {secret}"],
+                     ["node", "-e", f"login('{secret}')"],
+                     ["tool", "--pat", secret],
+                     ["tool", "--passcode=" + secret],
+                     ["tool", "login", secret],
+                     ["bash", "-o", secret, "x.sh"],
+                     ["python3", "-W", f"{secret}/x.py", "s.py"],
+                     ["python3", "run.py", secret, f"{secret}.py"],
+                     ["python3", "-m", f"a/{secret}"],
+                     [f"npm exec tool --token={secret}"],
+                     ["ruby", f"postgres://me:{secret}@db/x.rb"],
+                     ["ruby", f"me:{secret}@db/x"],
+                     [f"PGPASSWORD={secret} psql"],
+                     [f"PGPASSWORD=x/{secret}"],
+                     [f"postgres://me:{secret}@db", "worker"],
+                     ["", f"-p{secret}"],
+                     [f"worker:{secret}"]):
+            self.assertNotIn(secret, self.m.safe_cmdline(argv), argv)
+
+    def test_a_command_line_keeps_the_program_the_script_or_module_and_known_subcommands(self):
+        for argv, said in (
+                (["/usr/bin/npm", "ci"], "npm ci"),
+                (["npm", "run", "build", "--", "--x"], "npm run build ..."),
+                (["npm run build"], "npm run build"),
+                (["make", "secretword", "test", "other"], "make test ..."),
+                (["tool", "--password", "test"], "tool ..."),
+                (["bash", "/x/bin/deploy", "prod"], "bash /x/bin/deploy ..."),
+                (["bash", "-eu", "ship.sh"], "bash ship.sh ..."),
+                (["python3", "-u", "/x/worker.py", "--n", "3"], "python3 /x/worker.py ..."),
+                (["/usr/bin/python3.12", "-B", "-m", "unittest", "-q", "test_x"], "python3.12 -m unittest ..."),
+                (["bash", "-c", "npm ci"], "bash ..."),
+                (["node", "/x/node_modules/.bin/vitest", "run"], "node /x/node_modules/.bin/vitest run"),
+                (["node", "/x/node_modules/@playwright/test/cli.js", "test"], "node /x/node_modules/@playwright/test/cli.js test")):
+            self.assertEqual(self.m.safe_cmdline(argv), said, argv)
+
+    def test_a_holder_whose_program_name_could_be_a_secret_is_a_process_with_no_command_line(self):
+        # the command line is stood in for: a python started under another argv[0] cannot find its stdlib everywhere (CI)
+        p, pid = self.holder([sys.executable, "-c", self.HOLD])
+        read = self.m.read_text
+        with unittest.mock.patch.object(self.m, "read_text", side_effect=lambda path, *a: (
+                "worker:hunter2\0-c\0x\0" if path == f"/proc/{pid}/cmdline" else read(path, *a))):
+            said = self.m.describe_holder(self.path)
+        self.assertTrue(said.startswith(f"a process (pid {p.pid}, in "), said)
+        self.assertNotIn("hunter2", said)
+        self.assertNotIn("cmd:", said)
+
+    def test_a_holder_that_exits_while_the_heirs_are_listed_is_not_the_heir(self):
+        _, kid = self.locker_that_exited()
+        self.assertEqual(self.m.heir_pid(self.path), kid)
+        with unittest.mock.patch.object(self.m, "proc_start", return_value=None):
+            self.assertIsNone(self.m.heir_pid(self.path))
+
+    def locks_naming_a_stranger(self):
+        """(a live process that holds nothing, /proc/locks naming it): the dead locker's pid, reused."""
+        stranger = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stranger.wait)
+        self.addCleanup(stranger.kill)
+        return stranger.pid, self.locks_naming(stranger.pid)
+
+    def locks_naming(self, pid):
+        """A patch under which /proc/locks has one line, naming PID as the holder of self.path; no line when PID is None."""
+        table = "" if pid is None else f"1: FLOCK  ADVISORY  WRITE {pid} {self.at} 0 EOF\n"
+        read = self.m.read_text
+        return unittest.mock.patch.object(
+            self.m, "read_text", side_effect=lambda path, *a: table if path == "/proc/locks" else read(path, *a))
+
+    def test_a_reused_locker_pid_is_passed_over_for_the_process_that_holds_the_file(self):
+        _, kid = self.locker_that_exited()
+        _, patched = self.locks_naming_a_stranger()
+        with patched:
+            said = self.m.describe_holder(self.path)
+        self.assertIn(f"(pid {kid}, in ", said)
+
+    def test_of_two_processes_that_hold_the_file_the_older_is_named(self):
+        _, older, newer = self.locker_that_exited(heirs=2)
+        self.assertTrue(self.m.holds_lock(older, self.path) and self.m.holds_lock(newer, self.path))
+        self.assertLess(int(self.m.proc_start(older)), int(self.m.proc_start(newer)))
+        # a stand-in table: in a child PID namespace (WSL) /proc/locks drops the line of a locker that has exited
+        _, patched = self.locks_naming_a_stranger()
+        with patched:
+            said = self.m.describe_holder(self.path)
+        self.assertIn(f"(pid {older}, in ", said)
+
+    def test_a_reused_locker_pid_with_no_heir_is_not_described(self):
+        stranger, patched = self.locks_naming_a_stranger()
+        with patched:
+            self.assertEqual(self.m.describe_holder(self.path), f"a process (pid {stranger})")
+
+    def test_a_holder_whose_descriptors_may_not_be_read_is_still_described(self):
+        stranger, patched = self.locks_naming_a_stranger()      # as under `sudo flock`: live, and its fdinfo is closed to us
+        listdir = os.listdir
+
+        def closed(path):
+            if path == f"/proc/{stranger}/fdinfo":
+                raise PermissionError(13, "Permission denied", path)
+            return listdir(path)
+
+        with patched, unittest.mock.patch.object(self.m.os, "listdir", side_effect=closed):
+            said = self.m.describe_holder(self.path)
+        self.assertRegex(said, rf"^sleep \(pid {stranger}, in .+, cmd: sleep \.\.\.\), running \d+s$")
+
+    def job_holder(self, job_id, job_dir):
+        """A real lock holder whose command line is `<python> .../mutate-job _run JOBDIR`, JOBDIR ours, saying ID and DIR."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        tool = os.path.join(d, "mutate-job")
+        with open(tool, "w") as fh:
+            fh.write(self.HOLD)
+        with open(os.path.join(d, "job.json"), "w") as fh:
+            json.dump({"id": job_id, "dir": job_dir}, fh)
+        return self.holder([sys.executable, tool, "_run", d])[1]
+
+    def test_another_users_holder_never_has_its_job_directory_read(self):
+        pid = self.job_holder("j-chosen", "/chosen")
+        listdir = os.listdir
+
+        def closed(path):
+            if path == f"/proc/{pid}/fdinfo":
+                raise PermissionError(13, "Permission denied", path)
+            return listdir(path)
+
+        with unittest.mock.patch.object(self.m.os, "listdir", side_effect=closed), \
+                unittest.mock.patch.object(self.m, "load_spec", wraps=self.m.load_spec) as load:
+            said = self.m.describe_holder(self.path)
+        load.assert_not_called()
+        self.assertTrue(said.startswith(f"{os.path.basename(sys.executable)} (pid {pid}, in "), said)
+        self.assertNotIn("j-chosen", said)
+
+    def test_a_job_directory_another_user_owns_is_not_read(self):
+        pid = self.job_holder("j-chosen", "/chosen")
+        with unittest.mock.patch.object(self.m.os, "getuid", return_value=os.getuid() + 1), \
+                unittest.mock.patch.object(self.m, "load_spec", wraps=self.m.load_spec) as load:
+            said = self.m.describe_holder(self.path)
+        load.assert_not_called()
+        self.assertTrue(said.startswith(f"{os.path.basename(sys.executable)} (pid {pid}, in "), said)
+
+    def test_a_jobs_recorded_id_and_dir_keep_no_control_character(self):
+        pid = self.job_holder("j-1\x1b[31m\nx", "/a\r\x07b")
+        self.assertTrue(self.m.describe_holder(self.path).startswith(f"mutate-job j-1[31mx (pid {pid}, in /ab)"))
+
+    def test_another_programs_folder_keeps_no_control_character(self):
+        p, pid = self.holder([sys.executable, "-c", self.HOLD])
+        readlink = os.readlink
+        with unittest.mock.patch.object(self.m.os, "readlink", side_effect=lambda path, *a, **kw: (
+                "/a\x1b[31m\nb" if path == f"/proc/{pid}/cwd" else readlink(path, *a, **kw))):
+            said = self.m.describe_holder(self.path)
+        self.assertIn(f"(pid {p.pid}, in /a[31mb, cmd: ", said)
+
+    def test_a_long_command_line_is_cut(self):
+        said = self.m.safe_cmdline(["make"] + ["test"] * 100)
+        self.assertEqual((len(said), said[-3:]), (200, "..."))
 
     def test_a_program_that_only_has_a_run_argument_is_not_taken_for_a_job(self):
         tool = os.path.join(os.path.dirname(self.path), os.path.basename(self.path) + "-other-tool")
@@ -1421,6 +1676,135 @@ class OnTheMutationBox(Base):
         self.assertIn(b, argv)
         self.assertEqual(argv[argv.index("--") + 1:], ["sh", "-c", "grep", "-q", "alpha", "code.txt"])
 
+    def lifted(self, body, *cmd, own=None, at_top=False):
+        """A gate run from repo/web against a fake mutbox that records where it ran, its arguments (one a line) and its batch."""
+        os.mkdir(os.path.join(self.repo, "web"))
+        self.write("web/code.txt", "alpha\nbeta\n")
+        subprocess.run(GIT + ["-C", self.repo, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", self.repo, "commit", "-qm", "web"], check=True)
+        seen = os.path.join(self.tmp.name, "seen")
+        os.mkdir(seen)
+        self.fake_mutbox(f'pwd > {seen}/pwd\nprintf "%s\\n" "$@" > {seen}/argv\n'
+                         f'for a in "$@"; do case "$a" in *.json) cp "$a" {seen}/batch.json;; esac; done\n' + body)
+        ent = self.mut("m1", "alpha", "ALPHA")
+        if own:
+            ent["cmd"] = own
+        if at_top:
+            ent["file"] = "web/" + ent["file"]
+        b = self.batch([ent])
+        r = self.job("gate", b, "--dir", self.repo if at_top else os.path.join(self.repo, "web"), *cmd)
+        got = {}
+        for name in ("pwd", "argv", "batch.json"):
+            if os.path.exists(os.path.join(seen, name)):
+                with open(os.path.join(seen, name)) as fh:
+                    got[name] = fh.read()
+        return r, self.last_json(r), got, b
+
+    BOX_SURVIVOR = 'echo "1/1 SURVIVED [m1 m1] web/code.txt: alpha -> ALPHA"\necho "0 caught, 1 survived, 0 not run"\nexit 1\n'
+
+    def test_a_batch_from_a_subfolder_reaches_the_box_lifted_to_the_git_top(self):
+        r, j, got, b = self.lifted(self.BOX_SURVIVOR, own="grep -q alpha code.txt")
+        self.assertEqual((r.returncode, j["ranOn"], j["survived"]), (1, "mutbox", 1), r.stdout + r.stderr)
+        self.assertEqual(os.path.realpath(got["pwd"].strip()), os.path.realpath(self.repo))
+        sent = json.loads(got["batch.json"])
+        self.assertEqual((sent[0]["file"], sent[0]["cmd"]), ("web/code.txt", "cd -- web && grep -q alpha code.txt"))
+        self.assertEqual((sent[0]["id"], sent[0]["old"], sent[0]["new"]), ("m1", "alpha", "ALPHA"))
+        with open(b) as fh:      # the caller's own batch file is not rewritten
+            self.assertEqual(json.load(fh)[0]["file"], "code.txt")
+        self.assertEqual(j["file"], b)
+
+    def test_a_lifted_run_names_files_as_the_caller_did(self):
+        out = os.path.join(self.tmp.name, "run.txt")
+        r, j, _, _ = self.lifted(self.BOX_SURVIVOR, "--out", out, own="grep -q alpha code.txt")
+        self.assertEqual(j["survivors"], [{"id": "m1", "line": "1/1 SURVIVED [m1 m1] code.txt: alpha -> ALPHA"}], r.stderr)
+        with open(out) as fh:
+            self.assertNotIn("web/code.txt", fh.read())
+
+    def test_a_lifted_batch_runs_its_shared_command_in_the_subfolder(self):
+        _, j, got, _ = self.lifted(self.BOX_SURVIVOR, "--", "grep", "-q", "alpha", "code.txt")
+        argv = got["argv"].splitlines()
+        self.assertEqual(argv[argv.index("--") + 1:], ["sh", "-c", 'cd -- "$0" && exec "$@"', "web", "grep", "-q", "alpha", "code.txt"])
+        self.assertNotIn("cmd", json.loads(got["batch.json"])[0])
+
+    def test_cdpath_does_not_take_a_job_s_cmd_to_another_folder(self):
+        decoy = os.path.join(self.tmp.name, "decoy")
+        os.makedirs(os.path.join(decoy, "web"))
+        self.env["CDPATH"] = decoy
+        self.env["MUTATE_JOB_MUTBOX"] = "off"
+        r, j, _, _ = self.lifted("exit 2\n", own="cd web && grep -q alpha code.txt", at_top=True)
+        self.assertEqual((r.returncode, j["caught"], j["total"]), (0, 1, 1), r.stdout + r.stderr)
+
+    def test_a_lifted_batch_the_box_bounces_runs_here_from_the_subfolder(self):
+        r, j, _, _ = self.lifted('echo "mutbox: could not reach the box" >&2\nexit 2\n', own="grep -q alpha code.txt")
+        self.assertEqual((r.returncode, j["ranOn"], j["caught"], j["total"], j["restored"]), (0, "local", 1, 1, True), r.stdout + r.stderr)
+
+    def test_a_batch_with_a_file_outside_the_subfolder_is_not_lifted_and_runs_here(self):
+        mod = load_module()
+        for bad in ("/abs/a.py", "../a.py", "x/../../a.py", ".."):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mod.lift_batch([{"file": "ok.py"}, {"file": bad}], "web")
+        self.assertEqual(mod.lift_batch([{"file": "x/../a.py"}], "web"), [{"file": "web/x/../a.py"}])
+        os.mkdir(os.path.join(self.repo, "web"))
+        self.write("web/keep.txt", "kept\n")
+        subprocess.run(GIT + ["-C", self.repo, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", self.repo, "commit", "-qm", "web"], check=True)
+        seen = os.path.join(self.tmp.name, "box-ran")
+        self.fake_mutbox(f'touch {seen}\necho "1 caught, 0 survived, 0 not run"\n')
+        b = self.batch([{**self.mut("m1", "alpha", "ALPHA"), "file": "../code.txt", "cmd": "grep -q alpha ../code.txt"}])
+        j = self.last_json(self.job("gate", b, "--dir", os.path.join(self.repo, "web")))
+        self.assertFalse(os.path.exists(seen))
+        self.assertEqual((j["ranOn"], j["caught"], j["total"]), ("local", 1, 1), j)
+        self.assertIn("mutbox skipped: entry 1's file '../code.txt' is not below the folder", j["boxNote"])
+
+    def test_unlifting_changes_only_each_line_s_own_file_and_leaves_old_and_new_alone(self):
+        mod = load_module()
+
+        def back(names, text, sub="web"):
+            return mod.unlift_text(text, [{"file": n} for n in names], sub)
+        self.assertEqual(mod.unlift_text("1/2 SURVIVED [m1 check a[0] bound] web/a.py: 'x' -> 'y'\n2/2 CAUGHT [[x]] web/b.py: 'x' -> 'y'\n",
+                                         [{"file": "a.py", "id": "m1", "label": "check a[0] bound"}, {"file": "b.py", "label": "[x]"}], "web"),
+                         "1/2 SURVIVED [m1 check a[0] bound] a.py: 'x' -> 'y'\n2/2 CAUGHT [[x]] b.py: 'x' -> 'y'\n")
+        self.assertEqual(back(["index.ts", "src/web/index.ts"],
+                              "1/2 CAUGHT [a] web/index.ts: 'x' -> 'y'\n2/2 SURVIVED [b] web/src/web/index.ts: 'x' -> 'y'\n"),
+                         "1/2 CAUGHT [a] index.ts: 'x' -> 'y'\n2/2 SURVIVED [b] src/web/index.ts: 'x' -> 'y'\n")
+        self.assertEqual(back(["code.txt", "subweb/code.txt"], "2/2 SURVIVED [b] web/subweb/code.txt: 'x' -> 'y'\n"),
+                         "2/2 SURVIVED [b] subweb/code.txt: 'x' -> 'y'\n")
+        self.assertEqual(back(["code.txt", "web/code.txt"], "1/2 CAUGHT web/code.txt: 'x' -> 'y'\n2/2 CAUGHT web/web/code.txt: 'x' -> 'y'\n"),
+                         "1/2 CAUGHT code.txt: 'x' -> 'y'\n2/2 CAUGHT web/code.txt: 'x' -> 'y'\n")
+        self.assertEqual(back(["code.txt"], "1/1 SURVIVED [m1 m1] web/code.txt: 'see web/code.txt' -> 'x'\n"),
+                         "1/1 SURVIVED [m1 m1] code.txt: 'see web/code.txt' -> 'x'\n")
+        # the box's own words (not a verdict line): every lifted path at a path boundary, in one pass
+        self.assertEqual(back(["code.txt", "web/code.txt", "a.py"],
+                              "mutate: web/web/code.txt: OLD not found; web/code.txt and subweb/code.txt read; web/a.py too\n"),
+                         "mutate: web/code.txt: OLD not found; code.txt and subweb/code.txt read; a.py too\n")
+        self.assertEqual(back(["a.py"], "9/9 CAUGHT [z] web/a.py: 'x' -> 'y'\nplain line\n"), "9/9 CAUGHT [z] web/a.py: 'x' -> 'y'\nplain line\n",
+                         "a verdict number past the batch is left as it came")
+        self.assertEqual(back(["a.py"], "1/1 CAUGHT web/a.pyc: 'x' -> 'y'\n"), "1/1 CAUGHT web/a.pyc: 'x' -> 'y'\n",
+                         "a verdict line that names another file is left as it came")
+        self.assertEqual(back([], "web/a.py\n"), "web/a.py\n")
+
+    def test_the_box_s_own_words_about_a_lifted_file_name_it_as_the_caller_did(self):
+        r, j, _, _ = self.lifted('echo "mutate: baseline red: web/code.txt failed" >&2\nexit 2\n', own="grep -q alpha code.txt")
+        self.assertEqual(j["ranOn"], "local", r.stdout + r.stderr)
+        self.assertIn("baseline red: code.txt failed", j["boxNote"])
+        self.assertNotIn("web/code.txt", j["boxNote"])
+
+    def test_a_subfolder_reached_through_a_symlink_is_lifted_by_its_real_place(self):
+        link = os.path.join(self.tmp.name, "link-to-repo")
+        os.symlink(self.repo, link)
+        os.mkdir(os.path.join(self.repo, "web"))
+        mod = load_module()
+        self.assertEqual(mod.below_top(os.path.join(link, "web")), (os.path.realpath(self.repo), "web"))
+
+    def test_a_subfolder_named_like_an_option_is_not_read_as_one(self):
+        mod = load_module()
+        self.assertEqual(mod.lift_batch([{"file": "a.py", "cmd": "t"}], "-x")[0]["cmd"], "cd -- -x && t")
+
+    def test_a_subfolder_whose_name_needs_quoting_is_quoted_in_the_lifted_command(self):
+        mod = load_module()
+        self.assertEqual(mod.lift_batch([{"file": "a.py", "cmd": "t"}, {"file": "b.py"}, "junk"], "my web/x"),
+                         [{"file": "my web/x/a.py", "cmd": "cd -- 'my web/x' && t"}, {"file": "my web/x/b.py"}, "junk"])
+
     def test_link_env_reaches_mutbox_only_when_asked(self):
         self.fake_mutbox(f'echo "$@" > {os.path.join(self.tmp.name, "mutbox-argv.txt")}\n'
                          'echo "1/1 CAUGHT [m1 m1] code.txt: x -> y (exit 1)"\necho "1 caught, 0 survived, 0 not run"\n')
@@ -1445,6 +1829,20 @@ class OnTheMutationBox(Base):
                     argv = fh.read().split()
                 self.assertEqual(argv[argv.index("--timeout") + 1], str(whole), argv)
                 self.assertEqual((j["ranOn"], j["timeoutS"]), ("mutbox", whole), r.stderr)
+
+    def test_a_commit_made_while_a_bounced_batch_ran_here_is_not_a_file_left_changed(self):
+        # the box's baseline was red, the batch ran here, and the session committed meanwhile. The file
+        # holds what it held when the job started, so nothing was left unrestored, whatever `git status` says now.
+        self.fake_mutbox('echo "mutate: baseline red on the box" >&2\nexit 2\n')
+        self.write("code.txt", "alpha\nbeta\nuncommitted\n")
+        commit = shlex.join(GIT + ["-C", self.repo, "commit", "-qam", "mid-run"])
+        b = self.batch([self.mut("m1", "alpha", "ALPHA")])
+        r = self.job("gate", b, "--cmd", f"{commit} >/dev/null 2>&1; grep -q alpha code.txt")
+        j = self.last_json(r)
+        status = subprocess.run(["git", "-C", self.repo, "status", "--short"], capture_output=True, text=True)
+        self.assertEqual(status.stdout, "")      # the commit landed during the run
+        self.assertEqual((j["ranOn"], j["boxNote"]), ("local", "the remote box skipped: the tests are red there without the change, so the batch was moved to this machine\nmutate: baseline red on the box"))
+        self.assertEqual((r.returncode, j["exit"], j["caught"], j["total"], j["restored"]), (0, 0, 1, 1, True), r.stdout)
 
     def test_the_run_log_file_says_the_box_was_not_reached(self):
         self.fake_mutbox('echo "mutbox: could not reach the box" >&2\nexit 2\n')
@@ -1495,6 +1893,76 @@ class OnTheMutationBox(Base):
         self.assertEqual(j["ranOn"], "mutbox")
         self.assertEqual((j["caught"], j["survived"]), (0, 1))
 
+    def test_the_result_names_the_box_that_ran_the_batch(self):
+        self.fake_mutbox('echo "mutbox: ran on second-worker" >&2\n'
+                         'echo "1/1 CAUGHT [m1 m1] code.txt: x -> y (exit 1)"\necho "1 caught, 0 survived, 0 not run"\n')
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual((j["ranOn"], j["box"]), ("mutbox", "second-worker"))
+        self.assertNotIn("bounce", j)
+
+    def test_a_box_run_with_no_name_line_has_no_box(self):
+        self.fake_mutbox('echo "1/1 CAUGHT [m1 m1] code.txt: x -> y (exit 1)"\necho "1 caught, 0 survived, 0 not run"\n')
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual(j["ranOn"], "mutbox")
+        self.assertNotIn("box", j)
+
+    def test_a_bounce_says_why_and_which_box_refused(self):
+        for words, why, box in (
+                ("mutate: baseline red (exit 1): CMD [x] fails without the change", "baseline-red", "mutbox-worker"),
+                ("mutate: CMD [x] could not run (exit 127); nothing was tested\nmutate: baseline red (exit 127)", "cannot-run", "mutbox-worker"),
+                ("mutate: baseline timed out (infra, nothing tested)", "baseline-timeout", "mutbox-worker"),
+                ("mutbox: could not reach a free box: `ssh -- a worker` busy", "no-free-box", None),
+                ("mutate: refused for a reason of its own", "other", "mutbox-worker")):
+            with self.subTest(why=why):
+                named = "" if box is None else f'echo "mutbox: ran on {box}" >&2\n'
+                self.fake_mutbox(named + "cat >&2 <<'EOF'\n" + words + "\nEOF\nexit 2\n")
+                j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+                self.assertEqual((j["ranOn"], j["caught"], j["bounce"], j.get("box")), ("local", 1, why, box))
+
+    def test_a_bounce_reads_the_box_s_stdout_when_its_stderr_is_empty(self):
+        self.fake_mutbox('echo "mutbox: ran on box-b" >&2\n'      # mutbox always names the box once a job started
+                         "echo 'mutate: baseline red (exit 1): CMD [x] fails without the change'\nexit 2\n")
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual((j["ranOn"], j["bounce"], j["box"]), ("local", "baseline-red", "box-b"))
+        self.assertEqual(j["boxNote"], "box-b skipped: the tests are red there without the change, so the batch was moved to this machine\nmutate: baseline red (exit 1): CMD [x] fails without the change")
+
+    def test_a_bounce_is_read_from_the_tools_own_lines_not_the_suite_s_output(self):
+        """A sharded run's stderr holds the suite's last lines too."""
+        self.fake_mutbox("cat >&2 <<'EOF'\nmutate: shard 0 of 2 refused:\nError: worker could not run migrations\n"
+                         "  could not reach a free box, said the suite\nmutate: baseline red (exit 1): CMD fails without the change\nEOF\nexit 2\n")
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual((j["ranOn"], j["bounce"]), ("local", "baseline-red"))
+
+    def test_the_box_named_is_the_last_one_that_started_the_job(self):
+        self.fake_mutbox('echo "mutbox: ran on box-a" >&2\necho "mutbox: ran on box-b" >&2\necho "mutate: baseline red" >&2\nexit 2\n')
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual((j["ranOn"], j["box"]), ("local", "box-b"))
+
+    def test_a_red_baseline_on_the_box_is_told_as_a_skipped_box_not_as_the_batch_s_result(self):
+        # mutate's own words end "so nothing was caught; fix it and rerun", beside a batch that ran here
+        said = open(os.path.join(os.path.dirname(JOB), "mutate"), encoding="utf-8").read()
+        self.assertIn("fails without the change, so nothing was caught; fix it and rerun", said)      # the clause box_note takes out is mutate's own
+        self.fake_mutbox('echo "mutbox: ran on second-worker" >&2\n'
+                         'echo "mutate: baseline red (exit 1): CMD [x] fails without the change, so nothing was caught; fix it and rerun" >&2\nexit 2\n')
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual((j["ranOn"], j["caught"], j["bounce"]), ("local", 1, "baseline-red"))
+        self.assertEqual(j["boxNote"], "second-worker skipped: the tests are red there without the change, so the batch was moved to this machine\nmutate: baseline red (exit 1): CMD [x] fails without the change")
+        self.assertEqual(load_module().bounce_of(j["boxNote"]), "baseline-red")      # --stats reads old results by the note
+
+    def test_a_long_red_baseline_keeps_the_line_that_says_the_box_was_skipped(self):
+        self.fake_mutbox('echo "mutate: baseline red on the box" >&2\nprintf "%0400d" 0 >&2\nexit 2\n')
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        first, _, rest = j["boxNote"].partition("\n")
+        self.assertEqual(first + "\n", "the remote box skipped: the tests are red there without the change, so the batch was moved to this machine\n")
+        self.assertEqual(rest, load_module().tail("0" * 400, 300))
+
+    def test_a_local_run_that_tried_no_box_has_no_bounce(self):
+        self.env["MUTATE_JOB_MUTBOX"] = "off"
+        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), *GREP_ALPHA))
+        self.assertEqual(j["ranOn"], "local")
+        self.assertNotIn("bounce", j)
+        self.assertNotIn("box", j)
+
     def test_a_refusal_from_the_box_runs_the_batch_here_and_keeps_the_box_words(self):
         # exit 2 without a summary and without "could not reach": nothing ran there (a suite green here and red on the box,
         # which sees only PATH and LANG). The local baseline passed, so the verdict comes from here, not a refusal
@@ -1503,7 +1971,7 @@ class OnTheMutationBox(Base):
         r = self.job("gate", b, *GREP_ALPHA)
         j = self.last_json(r)
         self.assertEqual((r.returncode, j["caught"], j["total"], j["ranOn"], j["problem"]), (0, 1, 1, "local", ""), r.stderr)
-        self.assertEqual(j["boxNote"], "mutate: baseline red on the box")
+        self.assertEqual(j["boxNote"], "the remote box skipped: the tests are red there without the change, so the batch was moved to this machine\nmutate: baseline red on the box")
 
     def test_a_box_whose_baseline_timed_out_runs_the_batch_here_like_a_refusal(self):
         # mutate's exit 9 (baseline killed by --timeout) from the box is its speed, not a verdict; the local baseline passed
@@ -1517,8 +1985,10 @@ class OnTheMutationBox(Base):
         self.fake_mutbox('echo "mutate: baseline red on the box" >&2\nexit 2\n')
         b = self.batch([self.mut("m1", "alpha", "ALPHA")])
         j = self.last_json(self.job("gate", b, "--timeout", "20", "--cmd", "false"))
-        self.assertEqual(j["ranOn"], "local")
+        self.assertEqual((j["ranOn"], j["total"]), ("local", 0))
         self.assertIn("mutate exit 2", j["problem"])
+        # nothing ran here either, so the note may say only that the batch was moved, not that it ran
+        self.assertEqual(j["boxNote"], "the remote box skipped: the tests are red there without the change, so the batch was moved to this machine\nmutate: baseline red on the box")
 
     def test_the_heavy_lock_is_free_while_the_box_runs_the_batch(self):
         lock = self.env["HEAVY_LOCK"]
@@ -1595,17 +2065,15 @@ class OnTheMutationBox(Base):
         self.assertEqual(mod.MUTBOX, os.path.join(os.path.dirname(JOB), "mutbox"))
         self.assertTrue(os.access(mod.MUTBOX, os.X_OK))
 
-    def test_a_directory_that_is_not_the_git_top_stays_local(self):
-        # mutbox reads batch paths from the git top: a subdirectory run would send the wrong tree
+    def test_a_directory_in_no_git_tree_stays_local(self):
+        # mutbox ships a git working tree: a plain folder has none to send (a folder below a git top is sent lifted: see lifted)
         self.fake_mutbox('echo "1/1 CAUGHT [m1 m1] code.txt: x (exit 1)"\necho "1 caught, 0 survived, 0 not run"\n')
-        sub = os.path.join(self.repo, "sub")
-        os.mkdir(sub)
-        with open(os.path.join(sub, "code.txt"), "w") as fh:
+        plain = os.path.join(self.tmp.name, "plain")
+        os.mkdir(plain)
+        with open(os.path.join(plain, "code.txt"), "w") as fh:
             fh.write("alpha\n")
-        subprocess.run(["git", "-C", self.repo, "add", "-A"], check=True)
-        subprocess.run(GIT + ["-C", self.repo, "commit", "-qm", "sub"], check=True)
         b = self.batch([self.mut("m1", "alpha", "ALPHA")])
-        j = self.last_json(self.job("gate", b, "--dir", sub, *GREP_ALPHA))
+        j = self.last_json(self.job("gate", b, "--dir", plain, *GREP_ALPHA))
         self.assertEqual(j["ranOn"], "local")
 
 
@@ -1776,6 +2244,160 @@ class OtherHomeStaysHere(Base):
         self.assertTrue(self.connected())
 
 
+class DeferInputs(unittest.TestCase):
+    """the defer limit's and the marker's bad inputs, and the box run's stdin."""
+
+    def setUp(self):
+        self.job = runpy.run_path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "mutate-job"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def test_a_negative_or_unreadable_defer_limit_is_the_default(self):
+        for said in ("-1", "soon"):
+            with self.subTest(said=said), unittest.mock.patch.dict(os.environ, {"HEAVY_LOCK_BULK_DEFER_MAX": said}):
+                self.assertEqual(self.job["bulk_defer_max"](), 3600.0)
+
+    def test_a_marker_that_cannot_be_opened_is_no_gate(self):
+        lock = os.path.join(self.tmp, "lock")
+        os.mkdir(lock + ".gate")
+        self.assertFalse(self.job["gate_waiting"](lock))
+
+    def test_a_gate_job_that_cannot_mark_itself_now_goes_on_unmarked(self):
+        lock = os.path.join(self.tmp, "lock")
+        os.mkdir(lock + ".gate")
+        self.assertIsNone(self.job["mark_gate"](lock))
+        busy = os.path.join(self.tmp, "busy")
+        with open(busy + ".gate", "a") as looking:
+            fcntl.flock(looking, fcntl.LOCK_EX)
+            self.assertIsNone(self.job["mark_gate"](busy))
+        mark = self.job["mark_gate"](busy)
+        self.addCleanup(mark.close)
+        self.assertTrue(self.job["gate_waiting"](busy))
+
+    def test_the_capped_run_does_not_read_its_caller_s_stdin(self):
+        out, err = os.path.join(self.tmp, "out"), os.path.join(self.tmp, "err")
+        self.job["run_with_cap"](["readlink", "/proc/self/fd/0"], self.tmp, dict(os.environ), out, err, 30, [], 1)
+        with open(out) as fh:
+            self.assertEqual(fh.read().strip(), "/dev/null")
+
+
+class BulkWaitsBehindAGate(Base):
+    """a gate job queued for the heavy lock goes ahead of bulk jobs. A queued gate job holds a shared
+    flock on <lock>.gate, and a bulk job (--bulk, or a batch over one batch's cap) does not try the lock while it is held."""
+
+    def hold_lock(self, suffix="", mode=fcntl.LOCK_EX):
+        fh = open(self.env["HEAVY_LOCK"] + suffix, "a")
+        self.addCleanup(fh.close)
+        fcntl.flock(fh, mode)
+        return fh
+
+    def start(self, *args, cmd="grep -q alpha code.txt", entries=None):
+        b = self.batch(entries or [self.mut("m1", "alpha", "ALPHA")], name=f"batch{len(os.listdir(self.tmp.name))}.json")
+        return self.last_json(self.job("gate", b, *args, "--max-wait", "0.1", "--cmd", cmd))["job"]
+
+    def until(self, job, phase):
+        end = time.monotonic() + 30
+        while (got := self.last_json(self.job("status", job))).get("phase") != phase:
+            self.assertLess(time.monotonic(), end, got)
+            time.sleep(0.05)
+        return got
+
+    def done(self, job):
+        r = self.job("wait", job, "--max-wait", "30")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.last_json(r)
+
+    def until_marked(self, marked=True):
+        end = time.monotonic() + 30
+        while True:
+            with open(self.env["HEAVY_LOCK"] + ".gate", "a") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = False
+                except OSError:
+                    held = True
+            if held == marked:
+                return
+            self.assertLess(time.monotonic(), end, f"the marker is {'not ' if marked else 'still '}held")
+            time.sleep(0.05)
+
+    def test_a_gate_job_is_not_held_behind_a_waiting_bulk_job(self):
+        held = self.hold_lock()
+        order = os.path.join(self.tmp.name, "order")
+        bulk = self.start("--bulk", cmd=f"echo bulk >> {order}; grep -q alpha code.txt")
+        self.until(bulk, "queued")
+        gate = self.start(cmd=f"echo gate >> {order}; grep -q alpha code.txt")
+        self.until(gate, "queued")
+        self.until_marked()
+        held.close()
+        self.done(gate)
+        self.assertEqual(self.done(bulk)["bulk"], True)
+        with open(order) as fh:
+            ran = fh.read().split()
+        self.assertEqual(ran, sorted(ran, reverse=True))      # every run of the gate job, then every run of the bulk one
+        self.assertEqual(set(ran), {"gate", "bulk"})
+
+    def test_a_free_lock_is_left_to_a_waiting_gate_job(self):
+        marker = self.hold_lock(".gate", fcntl.LOCK_SH)
+        bulk = self.start("--bulk")
+        self.assertIn("a gate job is waiting", self.until(bulk, "queued")["heldBy"])
+        time.sleep(0.6)
+        self.assertEqual(self.last_json(self.job("status", bulk)).get("phase"), "queued")
+        marker.close()
+        self.assertNotIn("deferExpired", self.done(bulk))
+
+    def test_a_gate_job_does_not_defer_to_another(self):
+        self.hold_lock(".gate", fcntl.LOCK_SH)
+        j = self.done(self.start())
+        self.assertNotIn("bulk", j)
+        self.assertNotIn("queuedS", j)
+
+    def test_a_bulk_job_stops_deferring_after_the_limit(self):
+        self.env["HEAVY_LOCK_BULK_DEFER_MAX"] = "0.3"
+        self.hold_lock(".gate", fcntl.LOCK_SH)
+        j = self.done(self.start("--bulk"))
+        self.assertEqual(j["deferExpired"], True)
+        self.assertGreaterEqual(j["queuedS"], 0.2)
+
+    def test_a_batch_over_one_batch_s_cap_is_bulk_without_the_flag(self):
+        self.write("code.txt", "".join(f"line{i:02d}\n" for i in range(19)))
+        entries = [self.mut(f"m{i}", f"line{i:02d}", f"x{i}") for i in range(19)]
+        marker = self.hold_lock(".gate", fcntl.LOCK_SH)
+        job = self.start(entries=entries, cmd="test $(grep -c line code.txt) = 19")
+        self.until(job, "queued")
+        marker.close()
+        self.assertEqual(self.done(job)["bulk"], True)
+
+    def test_eighteen_entries_are_not_bulk(self):
+        self.write("code.txt", "".join(f"line{i:02d}\n" for i in range(18)))
+        entries = [self.mut(f"m{i}", f"line{i:02d}", f"x{i}") for i in range(18)]
+        self.hold_lock(".gate", fcntl.LOCK_SH)
+        self.assertNotIn("bulk", self.done(self.start(entries=entries, cmd="test $(grep -c line code.txt) = 18")))
+
+    def test_a_queued_gate_job_that_is_killed_leaves_no_marker(self):
+        self.hold_lock()
+        gate = self.start()
+        self.until(gate, "queued")
+        self.until_marked()
+        with open(os.path.join(self.jobs, gate, "pid")) as fh:
+            os.killpg(int(fh.read()), signal.SIGKILL)
+        self.until_marked(False)
+
+    def test_a_gate_job_s_test_command_does_not_carry_the_marker(self):
+        """A command the job leaves running must not keep bulk jobs deferring."""
+        held = self.hold_lock()
+        free = os.path.join(self.tmp.name, "free")
+        gate = self.start(cmd=f"flock -n {self.env['HEAVY_LOCK']}.gate true || exit 7; echo free >> {free}; grep -q alpha code.txt")
+        self.until(gate, "queued")
+        held.close()
+        self.done(gate)
+        with open(free) as fh:
+            said = fh.read().split()
+        with open(os.path.join(self.jobs, gate, "result.json")) as fh:
+            self.assertGreaterEqual(len(said), 3, fh.read())      # both baseline runs and the mutation found it free
+
+
 class HeldLockGoesToTheBox(Base):
     """a batch that finds the heavy lock held runs on the mutation box instead of queueing behind it (nine batches
     sat hours behind one). With the lock held there is no local baseline: the box's own mutate runs one, under
@@ -1825,6 +2447,36 @@ class HeldLockGoesToTheBox(Base):
         with open(self.argv_log) as fh:
             argv = fh.read().split()
         self.assertEqual(argv[argv.index("--timeout") + 1], "600")
+
+    def test_a_held_lock_and_a_subfolder_batch_go_to_the_box_lifted(self):
+        self.hold()
+        os.mkdir(os.path.join(self.repo, "web"))
+        self.write("web/code.txt", "alpha\n")
+        subprocess.run(GIT + ["-C", self.repo, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", self.repo, "commit", "-qm", "web"], check=True)
+        OnTheMutationBox.fake_mutbox(self, 'echo "1/1 CAUGHT [m1 m1] web/code.txt: x -> y (exit 1)"\necho "1 caught, 0 survived, 0 not run"\n')
+        b = self.batch([{**self.mut("m1", "alpha", "ALPHA"), "cmd": "grep -q alpha code.txt"}])
+        j = self.last_json(self.job("gate", b, "--dir", os.path.join(self.repo, "web"), "--max-wait", "20"))
+        self.assertEqual((j["ranOn"], j["caught"]), ("mutbox", 1), j)
+        self.assertNotIn("queuedS", j)
+
+    def test_a_held_lock_and_a_batch_that_cannot_be_lifted_queue_here_and_time_a_baseline(self):
+        """Not liftable is known before the lock route: the batch waits for the lock and times its baseline, as any batch that runs here."""
+        self.hold(3)
+        os.mkdir(os.path.join(self.repo, "web"))
+        self.write("web/keep.txt", "kept\n")
+        subprocess.run(GIT + ["-C", self.repo, "add", "-A"], check=True)
+        subprocess.run(GIT + ["-C", self.repo, "commit", "-qm", "web"], check=True)
+        seen = os.path.join(self.tmp.name, "box-ran")
+        OnTheMutationBox.fake_mutbox(self, f'touch {seen}\n' + self.CAUGHT)
+        b = self.batch([{**self.mut("m1", "alpha", "ALPHA"), "file": "../code.txt", "cmd": "grep -q alpha ../code.txt"}])
+        j = self.last_json(self.job("gate", b, "--dir", os.path.join(self.repo, "web"), "--max-wait", "60"))
+        self.assertFalse(os.path.exists(seen))
+        self.assertEqual((j["ranOn"], j["caught"], j["total"]), ("local", 1, 1), j)
+        self.assertIn("queuedS", j)
+        self.assertIsNotNone(j["baselineS"])
+        self.assertNotEqual(j["timeoutS"], 600)
+        self.assertIn("is not below the folder", j["boxNote"])
 
     def test_the_box_timeout_comes_from_the_option_or_the_variable(self):
         self.hold()
@@ -2030,17 +2682,94 @@ class Where(Base):
         OnTheMutationBox.fake_mutbox(self, "exit 0\n")
         self.assertEqual(self.where("--dir", self.repo), {"runsOn": "mutbox", "why": ""})
 
-    def test_a_dir_below_the_git_top_is_local(self):
+    def test_a_dir_below_the_git_top_is_the_box_too(self):
         OnTheMutationBox.fake_mutbox(self, "exit 0\n")
         sub = os.path.join(self.repo, "sub")
         os.mkdir(sub)
-        j = self.where("--dir", sub)
+        self.assertEqual(self.where("--dir", sub), {"runsOn": "mutbox", "why": ""})
+
+    def test_a_dir_in_no_git_tree_is_local(self):
+        OnTheMutationBox.fake_mutbox(self, "exit 0\n")
+        j = self.where("--dir", self.tmp.name)
         self.assertEqual(j["runsOn"], "local")
-        self.assertIn("git top", j["why"])
+        self.assertIn("is not in a git working tree whose top is at or above it", j["why"])
+
+    def test_a_dir_whose_git_work_tree_is_elsewhere_is_local(self):
+        """core.worktree names another folder as the top: the dir is not below it, so there is nothing to lift."""
+        OnTheMutationBox.fake_mutbox(self, "exit 0\n")
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.mkdir(elsewhere)
+        subprocess.run(["git", "-C", self.repo, "config", "core.worktree", elsewhere], check=True)
+        self.assertEqual(self.where("--dir", self.repo)["runsOn"], "local")
 
     def test_the_dir_defaults_to_here(self):
         OnTheMutationBox.fake_mutbox(self, "exit 0\n")
         self.assertEqual(self.where()["runsOn"], "mutbox")
+
+    def listed(self, ports):
+        """MUTBOX_HOSTS naming one box per entry of PORTS (name -> the port `ssh -G` gives it, in order); the names probed land in self.tried."""
+        self.env.pop("MUTATE_JOB_MUTBOX")
+        d = os.path.join(self.tmp.name, "fakessh")
+        os.mkdir(d)
+        cases = "".join(f'{n}) echo "hostname 127.0.0.1"; echo "port {p}";; ' for n, p in ports.items())
+        head = subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        with open(os.path.join(d, "ssh"), "w") as fh:      # anything but -G is `worker-commit`: the box is on this commit
+            fh.write(f'#!/bin/sh\nif [ "$1" != -G ]; then echo "{head}"; exit 0; fi\necho "$3" >> {self.tried}\ncase "$3" in {cases}esac\n')
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        self.env.update({"PATH": d + os.pathsep + self.env["PATH"], "MUTBOX_HOSTS": ",".join(ports)})
+
+    def open_port(self):
+        s = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(s.close)
+        return s.getsockname()[1]
+
+    def closed_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))      # bound and never listening: refused, and nothing else can take it
+        self.addCleanup(s.close)
+        return s.getsockname()[1]
+
+    def probed(self):
+        with open(self.tried) as fh:
+            return fh.read().split()
+
+    def test_listed_boxes_are_probed_in_order_and_the_first_that_answers_is_named(self):
+        self.listed({"box-a": self.closed_port(), "box-b": self.open_port()})
+        self.assertEqual(self.where("--dir", self.repo), {"runsOn": "mutbox", "why": "", "box": "box-b"})
+        self.assertEqual(self.probed(), ["box-a", "box-b"])
+
+    def test_a_first_box_that_answers_ends_the_probing(self):
+        self.listed({"box-a": self.open_port(), "box-b": self.open_port()})
+        self.assertEqual(self.where("--dir", self.repo), {"runsOn": "mutbox", "why": "", "box": "box-a"})
+        self.assertEqual(self.probed(), ["box-a"])
+
+    def test_no_listed_box_answering_is_local_and_says_why_for_each(self):
+        self.listed({"box-a": self.closed_port(), "box-b": self.closed_port()})
+        j = self.where("--dir", self.repo)
+        self.assertEqual((j["runsOn"], "box" in j), ("local", False))
+        self.assertIn("no listed box answered: `ssh box-a`", j["why"])
+        self.assertIn("; `ssh box-b`", j["why"])
+
+    def test_a_listed_transport_command_is_not_run_and_counts_as_answering(self):
+        self.listed({"box-a": self.closed_port()})
+        ran = os.path.join(self.tmp.name, "ran")
+        self.env["MUTBOX_HOSTS"] = f"box-a,touch {ran}"
+        self.assertEqual(self.where("--dir", self.repo), {"runsOn": "mutbox", "why": "", "box": f"touch {ran}"})
+        self.assertFalse(os.path.exists(ran))
+        self.assertEqual(self.probed(), ["box-a"])      # the command is not asked of `ssh -G` as though it were an alias
+
+    def test_a_listed_entry_that_does_not_parse_is_local_with_the_reason(self):
+        self.listed({"box-a": self.open_port()})
+        self.env["MUTBOX_HOSTS"] = "ssh 'box-a"
+        j = self.where("--dir", self.repo)
+        self.assertEqual(j["runsOn"], "local")
+        self.assertIn("MUTBOX_HOSTS entry", j["why"])
+
+    def test_a_transport_set_beside_the_list_is_what_mutbox_uses_so_nothing_is_probed(self):
+        self.listed({"box-a": self.closed_port()})
+        self.env["MUTBOX_TRANSPORT"] = "some transport"
+        self.assertEqual(self.where("--dir", self.repo), {"runsOn": "mutbox", "why": ""})
+        self.assertFalse(os.path.exists(self.tried))
 
     def test_a_default_box_with_no_host_is_local_with_the_reason(self):
         self.env.pop("MUTATE_JOB_MUTBOX")
@@ -2068,6 +2797,126 @@ class Where(Base):
         s.listen(1)
         NoHostForTheDefaultBox.fake_ssh(self, "hostname 127.0.0.1", f"port {s.getsockname()[1]}")
         self.assertEqual(self.where("--dir", self.repo), {"runsOn": "mutbox", "why": ""})
+
+
+class WhereSaysTheBoxVersion(Base):
+    """`mutate-job where` names a box and says when the commit that box was installed from is not the caller's pin. It runs
+    a copy of bin/ in a folder named for its commit, as a caller that pins a commit keeps it."""
+    PIN, OTHER = "1" * 40, "2" * 40
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop("MUTATE_JOB_MUTBOX")
+        self.asked = os.path.join(self.tmp.name, "asked")
+        s = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(s.close)
+        self.port = s.getsockname()[1]
+
+    def where_on_a_box(self, answer, rc=0, err="", folder=None, checkout=False):
+        """(`where`'s answer, the commit the caller runs from) when the box answers `worker-commit` with ANSWER and exit RC."""
+        top = os.path.join(self.tmp.name, folder or self.PIN)
+        for d in ("bin", "bugbait"):
+            shutil.copytree(os.path.join(HERE, d), os.path.join(top, d), ignore=shutil.ignore_patterns("__pycache__"))
+        pin = self.PIN
+        if checkout:
+            subprocess.run(["git", "init", "-q", top], check=True)
+            subprocess.run(GIT + ["-C", top, "commit", "-q", "--allow-empty", "-m", "c"], check=True)
+            pin = subprocess.run(["git", "-C", top, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        d = os.path.join(self.tmp.name, "fakessh")
+        os.mkdir(d)
+        with open(os.path.join(d, "answer"), "w") as fh:
+            fh.write(answer)
+        with open(os.path.join(d, "ssh"), "w") as fh:
+            fh.write(f'#!/bin/sh\nif [ "$1" = -G ]; then echo "hostname 127.0.0.1"; echo "port {self.port}"; exit 0; fi\n'
+                     f'echo "$*" >> {self.asked}\ncat {d}/answer\necho "{err}" >&2\nexit {rc}\n')
+        os.chmod(os.path.join(d, "ssh"), 0o755)
+        self.env.update({"PATH": d + os.pathsep + self.env["PATH"], "MUTBOX_HOSTS": "box-a,box-b"})
+        r = subprocess.run([sys.executable, os.path.join(top, "bin", "mutate-job"), "where", "--dir", self.repo], text=True,
+                           capture_output=True, cwd=self.repo, env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.last_json(r), pin
+
+    def assert_box_used_and_says(self, j, *words):
+        self.assertEqual((j["runsOn"], j["box"], j["why"]), ("mutbox", "box-a", ""))
+        for w in words:
+            self.assertIn(w, j.get("boxVersion", ""))
+
+    def test_a_box_on_another_commit_is_named_with_both_and_still_used(self):
+        j, _ = self.where_on_a_box(self.OTHER + "\n")
+        self.assert_box_used_and_says(j, "box-a", self.OTHER[:12], self.PIN[:12])
+        with open(self.asked) as fh:
+            self.assertEqual(fh.read(), "-- box-a worker-commit\n")      # asked of that box only; box-b is not tried
+
+    def test_a_box_on_the_callers_commit_says_nothing(self):
+        j, _ = self.where_on_a_box(self.PIN + "\n")
+        self.assertEqual(j, {"runsOn": "mutbox", "why": "", "box": "box-a"})
+        self.assertTrue(os.path.exists(self.asked))
+
+    def test_a_caller_in_a_git_checkout_compares_its_head(self):
+        j, head = self.where_on_a_box(self.OTHER + "\n", folder="clone", checkout=True)
+        self.assert_box_used_and_says(j, self.OTHER[:12], head[:12])
+
+    def test_a_box_whose_forced_command_predates_the_question_is_said_to_be_older(self):
+        j, _ = self.where_on_a_box("", rc=126, err="mutbox-ssh: only `worker` is allowed")
+        self.assert_box_used_and_says(j, "older")
+
+    def test_a_box_that_recorded_no_commit_is_said_so(self):
+        j, _ = self.where_on_a_box("")
+        self.assert_box_used_and_says(j, "records no commit", "from a checkout", "BUGBAIT_COMMIT=SHA")
+
+    def test_an_inherited_git_dir_does_not_answer_for_the_callers_checkout(self):
+        heads = {}
+        for name in ("mine", "other"):
+            top = os.path.join(self.tmp.name, name)
+            subprocess.run(["git", "init", "-q", top], check=True)
+            subprocess.run(GIT + ["-C", top, "commit", "-q", "--allow-empty", "-m", name], check=True)
+            heads[name] = subprocess.run(["git", "-C", top, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        m = load_module()
+        with unittest.mock.patch.object(m, "HERE", os.path.join(self.tmp.name, "mine", "bin")), \
+                unittest.mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(self.tmp.name, "other", ".git")}):
+            self.assertEqual(m.own_commit(), heads["mine"])
+
+    def test_an_answer_that_is_no_commit_is_not_echoed(self):
+        j, _ = self.where_on_a_box("surprise\n")
+        self.assert_box_used_and_says(j, "not known")
+        self.assertNotIn("surprise", j["boxVersion"])
+
+    def test_a_question_that_fails_says_why_and_the_box_is_still_used(self):
+        j, _ = self.where_on_a_box("", rc=255, err="Permission denied")
+        self.assert_box_used_and_says(j, "not known", "Permission denied")
+
+    def test_a_caller_that_cannot_tell_its_own_commit_asks_nothing(self):
+        j, _ = self.where_on_a_box(self.OTHER + "\n", folder="installed")
+        self.assertEqual(j, {"runsOn": "mutbox", "why": "", "box": "box-a"})
+        self.assertFalse(os.path.exists(self.asked))
+
+
+class BoxCommitNote(unittest.TestCase):
+    """mutbox's commit_note(): a box that cannot be asked in time, or at all, is said so and never raises."""
+
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("mutbox_note", os.path.join(HERE, "bin", "mutbox"))
+        self.m = importlib.util.module_from_spec(importlib.util.spec_from_loader("mutbox_note", loader))
+        loader.exec_module(self.m)
+
+    def note(self, script, **kw):
+        """The note for a transport that runs the shell SCRIPT when it is asked."""
+        return self.m.commit_note(["sh", "-c", script, "worker"], "1" * 40, **kw)
+
+    def test_a_transport_that_cannot_be_started_is_said_so(self):
+        note = self.m.commit_note(["/nonexistent/ssh", "worker"], "1" * 40)
+        self.assertIn("not known: /nonexistent/ssh cannot be started", note)
+
+    def test_a_box_that_does_not_answer_in_time_is_said_so(self):
+        self.assertIn("not known: no answer within 0.2 s", self.note("exec sleep 30", limit=0.2))
+
+    def test_a_box_that_floods_is_said_so(self):
+        self.assertEqual(self.note("head -c 5000 /dev/zero"), "its bugbait commit is not known: its answer is not a commit")
+
+    def test_a_box_has_ten_seconds_to_answer(self):
+        with unittest.mock.patch.object(self.m, "ask", return_value=(0, b"1" * 40, b"")) as ask:
+            self.m.commit_note(["ssh", "--", "box-a", "worker"], "1" * 40)
+        self.assertEqual(ask.call_args.args[1], 10)
 
 
 class FileRunsItsTests(unittest.TestCase):
@@ -2230,6 +3079,15 @@ class JobCap(Base):
         j = self.last_json(self.capped(*GREP_ALPHA, cap="1"))
         self.assertIn("job timed out", j["problem"])
         self.assertEqual(j["judged"], 1, j)
+
+    def test_a_capped_job_that_left_a_file_changed_is_exit_3_and_one_that_did_not_is_exit_2(self):
+        real = os.path.join(self.repo, "code.txt")
+        for body, want in (("exec sleep 300\n", 2), (f"echo drift >> {real}\nexec sleep 300\n", 3)):
+            with self.subTest(want=want):
+                self.write("code.txt", "alpha\nbeta\n")
+                self.fake_mutate(body)
+                r = self.capped(*GREP_ALPHA, cap="1")
+                self.assertEqual((r.returncode, self.last_json(r)["exit"]), (want, want), r.stdout + r.stderr)
 
     def test_a_line_no_test_covered_is_a_verdict_of_a_capped_job(self):
         self.fake_mutate('echo "1/2 NO-COVERAGE [m1 x] code.txt: alpha -> ALPHA"\nexec sleep 300\n')
@@ -2609,6 +3467,23 @@ class WorktreeGone(Base):
             with open(os.path.join(d, "result.json")) as fh:
                 self.assertTrue(json.load(fh)["problem"].startswith(want), n)
 
+    def test_a_buried_job_judges_its_files_by_what_they_hold_and_a_gone_tree_has_none_left_changed(self):
+        m = load_module()
+        ident = [os.stat(self.repo).st_dev, os.stat(self.repo).st_ino]
+        before = m.file_state(self.repo, ["code.txt"])
+        cases = {"committed": (self.repo, ident, True), "older-before-file": (self.repo, ident, False),
+                 "changed": (self.repo, ident, False), "gone": (os.path.join(self.tmp.name, "nowhere"), ident, True)}
+        for n, (path, wt, want) in cases.items():
+            with self.subTest(case=n):
+                if n == "changed":
+                    self.write("code.txt", "ALPHA\nbeta\n")
+                d = self.hand_job(f"j-20200101-000000-{n}", path, wt=wt)
+                with open(os.path.join(d, "before"), "w") as fh:
+                    fh.write(" M code.txt\n" if n == "older-before-file" else before)
+                m.bury_dead_job(d, self.dead_pid())
+                with open(os.path.join(d, "result.json")) as fh:
+                    self.assertIs(json.load(fh)["restored"], want)
+
     def test_reap_skips_a_job_younger_than_the_minimum_age(self):
         self.env["MUTATE_JOB_WATCH"] = "1000"
         job = self.start(self.second)
@@ -2862,6 +3737,18 @@ class NoGit(Base):
         with open(self.seen) as fh:
             self.assertEqual(set(fh.read().split()), {"alpha", "beta"})
         self.assertEqual(os.listdir(self.env["TMPDIR"]), [])
+        self.assertEqual(self.copies(), [])
+
+    def test_the_copy_is_gone_by_the_time_the_result_is_read(self):
+        # a caller reads the result while the runner may still be exiting, so hold its exit handlers back
+        slow = os.path.join(self.tmp.name, "slow-exit")
+        os.mkdir(slow)
+        with open(os.path.join(slow, "sitecustomize.py"), "w") as fh:
+            fh.write("import atexit, time\n_register = atexit.register\n"
+                     "atexit.register = lambda f, *a: _register(lambda: (time.sleep(3), f(*a)))\n")
+        self.env["PYTHONPATH"] = slow
+        r = self.gate([self.mut("m1", "alpha", "ALPHA")], "grep -q alpha code.txt")
+        self.assertEqual((r.returncode, self.last_json(r)["caught"]), (0, 1), r.stdout + r.stderr)
         self.assertEqual(self.copies(), [])
 
     def copies(self):

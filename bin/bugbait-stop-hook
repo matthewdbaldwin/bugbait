@@ -12,13 +12,14 @@ stdout: nothing, or one JSON line: {"decision": "block", "reason": TEXT} (surviv
 Exit 0 always. The hook never blocks twice in a row (stop_hook_active), never runs inside itself (BUGBAIT_HOOK_ACTIVE),
 and any failure of its own ends in "allow".
 
-JavaScript and TypeScript files are checked too, with the model's mutants only, against up to three test files run by the
+JavaScript and TypeScript files are checked too, with the mutants of `mutation-propose` only (the model's and, for
+TypeScript, its four fixed operators), against up to three test files run by the
 package's vitest or jest (bugbait/jshook.py chooses them; docs/claude-code-hook.md has the rules).
 
 The generator is rule based and local: with no model set nothing is sent anywhere. With one set (BUGBAIT_ASK_CMD, or
 BUGBAIT_MODEL_URL and BUGBAIT_MODEL), each file's diff, in parts of up to 20000 characters when it is longer than that
 (a BUGBAIT_HOOK_MAX_DIFF you set is a cap instead: a longer diff is not sent), also goes to `mutation-propose`, after the generator's mutants have run; the model's mutants that the generator did not already make
-are run too. A model that fails or is too slow costs only its own mutants.
+are run too. A model that fails or is too slow costs only its own mutants, and is still said when the operators ran.
 
 First, a canary mutant that breaks the file on import is run against its test module: if the tests still pass, they do
 not run the copy of the file, and the file is skipped with a note. When the canary step ends any other way than "caught",
@@ -567,6 +568,10 @@ def unreadable(source):
     return "mutate-job's result could not be read for %s; nothing is known about it" % source
 
 
+def no_tests(source):
+    return result("no-tests", "no mutants run for %s: its test command ran no tests" % source)
+
+
 def failed(run, res, rc, source):
     """The outcome of a result that says it did not run properly, else None."""
     if rc == 3 or res.get("restored") is False:
@@ -575,8 +580,8 @@ def failed(run, res, rc, source):
     if "job timed out" in problem:
         return job_timeout(run, source, res)
     if problem:
-        if "baseline" in problem and NO_TESTS_EXIT in problem:
-            return result("no-tests", "no mutants run for %s: its test command ran no tests" % source)
+        if "baseline" in problem and (NO_TESTS_EXIT in problem or res.get("noTests")):
+            return no_tests(source)
         code = "baseline-red" if "baseline" in problem else "job-problem"
         return result(code, "no mutants run for %s: %s" % (source, short(problem, 100)))
     return None
@@ -634,6 +639,8 @@ def canary(run, source, cmd):
         run.limit = res.get("timeoutS")
         return None
     if rc == 1 and res.get("survived") == 1:
+        if res.get("noTests"):                   # a runner set to pass with no tests passes the broken file too
+            return no_tests(source)
         return result("not-imported", "the tests do not run the copy of %s (an installed package, or no import of it?); "
                                       "skipped, nothing sent" % source)
     return result("result-unreadable", unreadable(source))
@@ -707,7 +714,7 @@ def split_diff(diff, size):
 
 def propose(run, source, cmd, diff, batch, cap, until=None):
     """Ask for CAP mutants of one file's diff, or of a part of it, not waiting past UNTIL. None when BATCH was written,
-    else the outcome."""
+    else the outcome. One marked "wrote" left BATCH too: the model failed and only the fixed operators' mutants are in it."""
     left = run.left()
     if left < 10:
         return result("budget", "out of time before " + source)
@@ -728,6 +735,11 @@ def propose(run, source, cmd, diff, batch, cap, until=None):
         return slow
     if p is MISSING:
         return result("tool-missing", "mutation-propose was not found")
+    why = model_error(p.stdout)
+    if why:
+        out = slow if time.time() - started >= model_timeout else \
+            result("propose-failed", "mutation-propose could not run for %s (%s)" % (source, why[:120]))
+        return dict(out, wrote=p.returncode == 0)
     if p.returncode == 1:
         return result("propose-empty", "no usable mutant proposed for " + source)
     if p.returncode != 0:
@@ -736,6 +748,14 @@ def propose(run, source, cmd, diff, batch, cap, until=None):
         why = (p.stderr.strip().splitlines() or ["no reason given"])[-1][:120]
         return result("propose-failed", "mutation-propose could not run for %s (%s)" % (source, why))
     return None
+
+
+def model_error(stdout):
+    """What mutation-propose's summary line says went wrong with the model, or None."""
+    try:
+        return json.loads(stdout.strip().splitlines()[-1]).get("model_error")
+    except (ValueError, IndexError, AttributeError):
+        return None
 
 
 def read_survivors(run, source, res, entries):
@@ -831,7 +851,7 @@ def proposed(run, source, cmd, diff, cap, until):
     """(the model's entries for SOURCE from DIFF, None), or ([], the outcome)."""
     batch = os.path.join(run.workdir, "proposed.json")
     out = propose(run, source, cmd, diff, batch, cap, until)
-    if out:
+    if out and not out.get("wrote"):
         return [], out
     entries = load_batch(batch)
     if entries is None:
@@ -840,8 +860,8 @@ def proposed(run, source, cmd, diff, cap, until):
     entries = [e for e in entries
                if isinstance(e, dict) and isinstance(e.get("file"), str) and os.path.normpath(e["file"]) == source]
     if not entries:                               # a mutant elsewhere says nothing about this change
-        return [], result("propose-empty", "no usable mutant proposed for " + source)
-    return entries, None
+        return [], out or result("propose-empty", "no usable mutant proposed for " + source)
+    return entries, out
 
 
 def diff_limit():
@@ -871,7 +891,7 @@ def model_mutants(run, source, cmd, diff, generated):
         return result("propose-empty", "no usable mutant proposed for " + source)
     each = -(-cap // len(ask))
     until = time.time() + run.left() / 2          # the other half is for running what comes back
-    entries, bad, answered, late = [], None, 0, False
+    entries, bad, failed_model, answered, late = [], None, None, 0, False
     for n, part in enumerate(ask):
         if n and until - time.time() < 10:
             late = True
@@ -880,6 +900,7 @@ def model_mutants(run, source, cmd, diff, generated):
         entries += got
         answered += not out or out["code"] == "propose-empty"
         bad = bad or out
+        failed_model = failed_model or (out if out and out.get("wrote") else None)
         if out and out["code"] in ("budget", "tool-missing"):
             break
     said = "the model saw %d of %d parts of %s's diff" % (answered, len(parts), source) if answered < len(parts) else ""
@@ -897,6 +918,9 @@ def model_mutants(run, source, cmd, diff, generated):
             made.add(what)
             new.append(e)
     r = run_batch(run, source, cmd, new[:cap], "--limits") if new else result("clean")
+    if failed_model:                # the operators' mutants ran; the model's are still missing
+        what = {"code": failed_model["code"], "note": failed_model["note"]}
+        r = dict(r, **(what if r["code"] == "clean" else {"model_code": what["code"], "model_note": what["note"]}))
     return dict(r, parts=said, retry=r["retry"] or retry)
 
 

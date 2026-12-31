@@ -1804,6 +1804,13 @@ class Parts(unittest.TestCase):
     def run_of(self, seconds):
         return self.hook.Run(self.root, time.time() + seconds, {}, BIN, self.root)
 
+    def test_a_no_tests_mark_renames_only_a_baseline_problem(self):
+        def code(problem):
+            return self.hook.failed(self.run_of(60), {"problem": problem, "noTests": True}, 2, "a.py")["code"]
+
+        self.assertEqual(code("baseline: the test command fails on the unchanged tree (exit 1)"), "no-tests")
+        self.assertEqual(code("job died"), "job-problem")
+
     def ask(self, seconds, cap):
         """model_mutants on a two-part diff: (the `until` of each request, the batch run, the result)."""
         os.environ["BUGBAIT_HOOK_MAX_MUTANTS"] = str(cap)

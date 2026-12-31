@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""mutate-job gate BATCH.json [--cmd 'TEST CMD' | -- CMD...] [--dir D] [--shards N] [--timeout S] [--max-wait S] [--job-cap S] [--out FILE] [--limits] [--link-env] [--cache]
+"""mutate-job gate BATCH.json [--cmd 'TEST CMD' | -- CMD...] [--dir D] [--shards N] [--timeout S] [--max-wait S] [--job-cap S] [--out FILE] [--limits] [--link-env] [--cache] [--bulk]
 mutate-job wait|status|cancel JOB | --batch BATCH.json
 mutate-job reap
 mutate-job where [--dir D]
+mutate-job stats [--since DAYS] [--json] [--max-bounce PCT]
 
 With neither --cmd nor `-- CMD`, a batch whose every entry has its own "cmd" needs no runner. Otherwise the runner comes
 from DIR's package.json: vitest if it depends on vitest, else jest if it depends on jest (run as
@@ -13,7 +14,7 @@ never polls (a model that waits with sleep/tail loops spends a turn per poll: on
 
 `gate` checks the batch (`mutate --check`), times a baseline for each distinct test command the batch uses (the --cmd, and each entry's own "cmd"), two runs of each,
 sets the per-mutation timeout from the slowest run (max(60, ceil(3 x slowest baseline)) s, widened by half per extra worker the run has, or --timeout, rounded up to whole seconds: the mutation box's forced command takes an integer; with --shards a run here also gets
---recheck-timeout max(60, ceil(3 x slowest baseline)), not widened, for mutate's serial re-check, which runs alone; not with --timeout, and not on the mutation box), then runs the batch in the background (on the mutation box through `mutbox run` when DIR is the git top and the
+--recheck-timeout max(60, ceil(3 x slowest baseline)), not widened, for mutate's serial re-check, which runs alone; not with --timeout, and not on the mutation box), then runs the batch in the background (on the mutation box through `mutbox run` when DIR is in a git working tree (a batch from a folder below the top is sent lifted to the top) and the
 box answers, else `mutate --isolate [--shards N] --batch` here; MUTATE_JOB_MUTBOX=off keeps it here, MUTATE_RECHECK_HOSTS included, which otherwise splits a --shards run's serial re-check: see mutate), and waits up to --max-wait seconds (default 100) for it. The job outlives this call.
 The workers are not the --shards asked for: a run on k workers has the timeout, and so the default job cap, of a request for k shards, never less.
 A run here reads this machine's idle cores once (the cpus less the 1-minute load, or MUTATE_FREE_CORES), sizes the timeout for the workers they
@@ -26,8 +27,10 @@ name no address (and no proxy would resolve it), the run stays here without tryi
 
 Output: one JSON line, for a script or an agent to read:
   {"file", "total", "caught", "survived", "notRun", "unresolved" (killed by --timeout and again alone, now or as --cache remembers it, or a shard survivor the timeout killed alone, or the run alone could not start: neither caught nor survived; exit 2), "reused" (how many verdicts --cache took from the cache instead of running; 0 without it), "survivors": [{"id", "line"}], "restored", "problem",
-   "exit", "job", "shards", "shardsEffective" (the workers the run had: lower than shards when the machine had fewer idle cores or the batch fewer entries. "timeoutS" and the default "jobCapS" are sized for the workers known when the timeout was set: for a run here that is shardsEffective; for a box run it is the most the box could use, the least of shards and the entries, so when the box says it lowered them shardsEffective drops and timeoutS stays at that upper bound), "shardsNote" ("" or why), "timeoutS", "baselineS", "wallS", "notRunLines", "ranOn": "mutbox"|"local" (null when the job died), "boxNote" (only when the box did not run it: "mutbox skipped: why", or after a fallback the box's own words, 300 characters),
+   "noTests" (true, and only then present: the last baseline run here printed jest's or vitest's "no tests found" line, exited with the code that line names, and printed no test summary),
+   "exit", "job", "shards", "shardsEffective" (the workers the run had: lower than shards when the machine had fewer idle cores or the batch fewer entries. "timeoutS" and the default "jobCapS" are sized for the workers known when the timeout was set: for a run here that is shardsEffective; for a box run it is the most the box could use, the least of shards and the entries, so when the box says it lowered them shardsEffective drops and timeoutS stays at that upper bound), "shardsNote" ("" or why), "timeoutS", "baselineS", "wallS", "notRunLines", "ranOn": "mutbox"|"local" (null when the job died), "box" (the box a job started on, as `mutbox run` named it; absent when none did), "bounce" (only after a fallback: why the box did not give the verdict, one of no-free-box, cannot-run, baseline-timeout, baseline-red, other), "boxNote" (only when the box did not run it: "mutbox skipped: why", or after a fallback the box's own words, 300 characters; when the tests were red there, a first line saying the box was skipped comes before them),
    "queuedS", "queuedBehind" (only after a wait for the heavy lock: seconds waited, and who held it when the wait began),
+   "bulk" (only a bulk job: true) and "deferExpired" (only when it stopped letting gate jobs go first),
    "lane": "light"|"heavy" and "laneWhy" (light skipped the heavy lock, below),
    "jobCapS" (the mutate phase's cap in seconds), "fallbackCapS" (only after a box run fell back here: the seconds of it the local run got), "lockHeldBy" (only when the lock was held at the start and the batch went to the box without queueing)}
   `judged` (only when the job-cap stopped the run or it was cancelled: how many of the lines mutate had printed were a verdict, CAUGHT, SURVIVED or NO-COVERAGE; a not-run, flaky or unresolved line is not).
@@ -35,7 +38,7 @@ Output: one JSON line, for a script or an agent to read:
   so DIR's files are not edited. Test commands must use relative paths there: one that names DIR by its absolute path tests
   the unchanged files.
   `survivors[].line` is mutate's SURVIVED or NO-COVERAGE line verbatim (NO-COVERAGE: no test ran the line, so it was not run); `id` is the batch entry's id (its 1-based position
-  when it has none). `restored` is false when `git status --short` in DIR differs after the run.
+  when it has none). `restored` is false when a batch file holds something else after the run than when the job started (its content, mode, or a link in its place), committed or not, or a change is left staged in the index.
   `problem` is empty, or says why nothing (or not everything) ran: a batch entry that does not apply
   (the BAD lines of `mutate --check`; with --limits, `mutate --check --limits` also refuses a batch of more than 18 entries, two entries
   on one line, or a test command that runs the full suite, as a "check:" problem naming --limits, before any baseline), a red baseline (the job runs each command's baseline twice and sizes the timeout from the slowest run; a problem names the command when the batch has more than one, and a problem in a command's second run says "(second run)"), a baseline killed by --timeout, or by MUTATE_JOB_BASELINE_MAX (default 3600 s per baseline run, mutate-job's own, so not with --timeout; "baseline timed out (infra, nothing tested)", as mutate's exit 9: not a red suite), a baseline that could not run (exit 126 or 127: the
@@ -63,10 +66,15 @@ of 600000 ms and --max-wait 540: one call then covers nine minutes. An agent's f
                A job whose runner died is buried the same way from any session: exit 2, "job died", and its --out file says so.
   status JOB   the same without waiting
   cancel JOB   stops the job; mutate puts every file back, and wait then reports exit 130
-  where        prints {"runsOn": "mutbox"|"local", "why"}: where a batch from D (default here) would run now. Local when
-               MUTATE_JOB_MUTBOX=off, there is no mutbox, D is not its git top, the default box has no host, or its ssh
-               port takes no TCP connection within 5 s (a named box, or one behind a proxy, counts as the box), or $HOME is not the account's
-               home (mutbox then contacts no box: see the top of bin/mutbox). A scheduler can read it.
+  where        prints {"runsOn": "mutbox"|"local", "why"}: where a batch from D (default here) would run now. With MUTBOX_HOSTS
+               (and no MUTBOX_TRANSPORT) the listed boxes are probed in order (a TCP connect to each alias's ssh port) and "box"
+               names the first that answers; a busy box answers, and an entry that is a whole command is not checked. That box
+               is then asked for the commit its bugbait was installed from (`ssh NAME worker-commit`, 10 s at most), and
+               "boxVersion" says when it is not this caller's (its checkout's HEAD, or the folder named for a commit that it
+               runs from), or cannot be read; the box is used all the same. Local when
+               MUTATE_JOB_MUTBOX=off, there is no mutbox, D is in no git working tree, no listed box answers, the default box has
+               no host or its ssh port takes no TCP connection within 5 s (MUTBOX_TRANSPORT, or a box behind a proxy, counts as
+               the box), or $HOME is not the account's home (mutbox then contacts no box: see the top of bin/mutbox). A scheduler can read it.
   reap         stops every unfinished job whose worktree is gone or replaced, and says so. A job also does it
                itself: it records its worktree's device and inode at gate, looks every MUTATE_JOB_WATCH seconds (default 5) while
                queued, in the baseline and in the mutate phase, and after two misses running stops like a cancel with exit 130 and
@@ -78,7 +86,7 @@ of 600000 ms and --max-wait 540: one call then covers nine minutes. An agent's f
 One heavy job at a time per box: after its check a job takes the flock at $HEAVY_LOCK (default
 ~/.cache/heavy-job.lock; `off` disables) and, while another holds it, shows phase "queued" and waits (cancel works).
 While it is queued, a `gate`, `wait` or `status` call writes who holds the lock to stderr, at once and then every 60 s (MUTATE_JOB_QUEUE_NOTE seconds):
-`mutate-job: queued 1m00s for the heavy lock, held by mutate-job j-... (pid N, in DIR), held 4m10s; `heavy-lock who` says more` (`heavy-lock` is an optional helper outside this repo that adds the holder's session and review rounds). Another holder (flock, a wrapper script) shows its program, pid, directory and run time, never its arguments.
+`mutate-job: queued 1m00s for the heavy lock, held by mutate-job j-... (pid N, in DIR), held 4m10s; `heavy-lock who` says more` (`heavy-lock` is an optional helper outside this repo that adds the holder's session and review rounds). Another holder shows its program, pid, directory and run time, and (except `flock`) of its command line only the program's name, an interpreter's script or -m module and a few known subcommands (ci, install, test, run, build, exec and the like), the rest as `...`, cut to 200 characters. When the process that took the lock has exited (`exec 9>>LOCK; flock 9`), the oldest live process still holding the file is named.
 The lock is held through the baseline and freed while mutbox runs the batch; a box that cannot be reached means the lock is taken again for the local run.
 A batch that finds the lock held when it would take it, and would go to the mutation box, does not queue: it goes to the
 box at once with no baseline here (the box's mutate runs its own), under --timeout or MUTATE_JOB_BOX_TIMEOUT (default 600 s), and
@@ -91,9 +99,24 @@ together; run_all-timings.json in DIR's common git dir, or RUN_ALL_TIMINGS) neit
 test commands get no HEAVY_LOCK_HELD. A light job whose own baseline takes 10 s or more is demoted to heavy before its mutations
 run: it queues for the lock, holds it and exports HEAVY_LOCK_HELD ("laneWhy" starts "demoted:"). A slower, unmeasured or
 other command is heavy. MUTATE_JOB_LIGHT_LANE=off: all heavy.
+A gate job goes ahead of bulk jobs (--bulk, or a batch of more than 18 entries): a queued gate job holds a shared flock on
+<lock>.gate, and a bulk job does not try the lock while one does, for up to HEAVY_LOCK_BULK_DEFER_MAX seconds (default 3600) of
+queueing; then it takes its turn like any other ("deferExpired": true). A running job is never interrupted, and a `flock` waiting
+in the kernel's own queue still goes before any job that polls, as before.
 `flock ~/.cache/heavy-job.lock CMD` makes any other heavy command (an install, a full test run) queue the same way.
 The job exports HEAVY_LOCK_HELD=<lock path> to its test commands, and a wrapper of yours that takes the same lock can skip it when it sees that, so an install
 run from inside a job does not wait on the job's own lock. A hand-written `flock` inside a job's --cmd would: don't.
+
+`stats` counts this machine's batches of the last --since DAYS (default 7) from their results: how many tried a mutation box,
+how many ran on each ("box"; "unnamed" for a result older than that field), and how many bounced (tried a box and ran here), by
+"bounce" reason ("other" is a new result whose box's words matched no rule). A result older than "bounce" has its reason read from
+"boxNote" by the same rule, "unknown" when none matches; a note that says "mutbox skipped:" tried no box. "bounced off" names the
+box each bounced batch started on ("unnamed" when no box got that far or the result is older than "box"). "died" counts a result
+with neither "mutbox" nor "local" as "ranOn" (a job that died or was reaped). Only folders named j-* are read, and a job folder is
+removed after 7 days, so a longer --since sees only what is still there. It also prints the median wait of the batches that queued for the heavy lock, and
+how many results were unreadable (skipped) or had no start time (dated by the file). --json prints the counts as one object, with "jobsFolder": false when there is no jobs folder.
+Exit 1 ("BREACH") when more than --max-bounce PCT (default 20) of the batches that tried a box bounced (the exact share: 20.04% is over 20, though "bouncedPct" and the "bounced:" line round it to 20.0), and at least 10 tried one
+(fewer: "too few to judge", exit 0); exit 2 for a bad flag or any failure, so a 1 is only ever a breach. No jobs folder: "no jobs", exit 0.
 
 Jobs live in $MUTATE_JOB_DIR (default ~/.cache/mutate-jobs); a directory untouched for 7 days is removed
 when the next gate starts. Run the suite's mutations from one place at a time per tree: --isolate keeps the
@@ -101,11 +124,13 @@ tree free to edit, but two batches at once share the machine and each other's ti
 """
 import atexit
 import fcntl
+import hashlib
 import json
 import math
 import os
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import socket
@@ -118,6 +143,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))      # a checkout: the repo root, for bugbait/ (an install finds it in site-packages)
 from bugbait import module_timings  # noqa: E402
+from bugbait.limits import LIMIT_ENTRIES  # noqa: E402
 MUTATE = os.environ.get("MUTATE_JOB_MUTATE") or os.path.join(HERE, "mutate")  # the override is for the tests
 MUTBOX = os.environ.get("MUTATE_JOB_MUTBOX") or os.path.join(HERE, "mutbox")  # "off" keeps every run on this box
 BOX_HOST = "mutbox-worker"      # the host in mutbox's default transport
@@ -129,7 +155,13 @@ DEFAULT_MAX_WAIT = 100.0
 DEFAULT_QUEUE_NOTE = 60.0
 DEFAULT_BOX_TIMEOUT = 600
 HELD_CAP_TIMEOUT = 120    # seconds a mutation, for the whole-job cap of a batch sent to the box with no baseline here
+DEFAULT_BULK_DEFER = 3600.0      # seconds a bulk job lets queued gate jobs go first (bulk_defer_max)
 
+# jest's and vitest's own line when they found no test file to run, exit 1, or 0 with passWithNoTests set
+_NO_TESTS = re.compile(r"^No (?:tests|test files) found, exiting with code ([01])\s*$", re.M)
+# a line of their summaries, printed once they ran test files: jest's "Tests:", vitest's "Test Files" and "Tests  N"
+_TEST_SUMMARY = re.compile(r"^\s*(?:Tests:|Test Files\s|Tests\s+\d)", re.M)
+_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 _VERDICT = re.compile(r"^(\d+)/\d+ (CAUGHT|SURVIVED|NOT-RUN|FLAKY|UNRESOLVED|NO-COVERAGE)\b.*$", re.M)
 _SUMMARY = re.compile(r"^(\d+) caught, (\d+) survived, (\d+) not run(?:, (\d+) unresolved)?$", re.M)
 
@@ -153,36 +185,90 @@ def held_env():
     return {"HEAVY_LOCK_HELD": path} if path else {}
 
 
-def take_heavy_lock(cancelled, on_wait):
+def bulk_defer_max():
+    """Seconds a bulk job lets gate jobs go first before it takes its turn anyway: HEAVY_LOCK_BULK_DEFER_MAX, default 3600."""
+    try:
+        v = float(os.environ.get("HEAVY_LOCK_BULK_DEFER_MAX") or DEFAULT_BULK_DEFER)
+    except ValueError:
+        return DEFAULT_BULK_DEFER
+    return v if v >= 0 else DEFAULT_BULK_DEFER
+
+
+def gate_waiting(path):
+    """True while a gate job is queued for the lock at PATH: each holds a shared flock on PATH.gate meanwhile, which the
+    kernel drops when the job dies. A marker that cannot be opened is no gate."""
+    try:
+        with open(path + ".gate", "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def mark_gate(path):
+    """The shared flock that says a gate job is queued at PATH (a file to keep open), or None when it cannot be had now."""
+    try:
+        fh = open(path + ".gate", "a")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return fh
+    except OSError:      # a bulk job is looking right now: the next poll takes it
+        fh.close()
+        return None
+
+
+def take_heavy_lock(cancelled, on_wait, bulk=False, on_expired=lambda: None):
     """Block until this job holds the heavy-job lock; the lock lasts as long as the returned file stays
     open (the kernel drops it if the job dies). Calls on_wait() once if it has to queue. None when
-    cancelled while queued, or when the lock is off."""
+    cancelled while queued, or when the lock is off.
+
+    A queued gate job (any job not `bulk`) marks itself (mark_gate). A bulk job does not try the lock while one is
+    marked, for bulk_defer_max() seconds of queueing; then it calls on_expired() and takes its turn like the others."""
     path = heavy_lock_path()
     if path is None:
         return open(os.devnull)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fh = open(path, "a")
-    waited = False
-    while True:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fh
-        except OSError:
-            if not waited:
-                waited = True
+    since, mark, expired = None, None, False
+    try:
+        while True:
+            if bulk and not expired and since is not None and time.monotonic() - since >= bulk_defer_max():
+                expired = True
+                on_expired()
+            if not (bulk and not expired and gate_waiting(path)):
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fh
+                except OSError:
+                    pass
+            if not bulk and mark is None:
+                mark = mark_gate(path)      # before on_wait: "queued" is only said once the bulk jobs can see it
+            if since is None:
+                since = time.monotonic()
                 on_wait()
             if cancelled:
                 fh.close()
                 return None
             time.sleep(0.2)
+    finally:
+        if mark:
+            mark.close()
 
 
-def try_heavy_lock():
-    """The heavy-job lock if it is free now (a file to keep open, as take_heavy_lock returns), else None: no waiting."""
+def try_heavy_lock(bulk=False):
+    """The heavy-job lock if it is free now (a file to keep open, as take_heavy_lock returns), else None: no waiting.
+    A bulk job also gets None while a gate job is queued for it."""
     path = heavy_lock_path()
     if path is None:
         return open(os.devnull)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if bulk and gate_waiting(path):
+        return None
     fh = open(path, "a")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -232,29 +318,145 @@ def proc_age(pid):
         return None
 
 
+CMDLINE_MAX = 200
+_SUBCOMMANDS = frozenset("audit build check ci deploy dev exec install lint pack publish run start test typecheck update".split())
+_SHELL_FLAGS = frozenset("-e -u -x -l -eu -ex -ux -eux".split())
+_PYTHON_FLAGS = frozenset("-u -B -I -E -O -s -S".split())
+# an interpreter's flags that take no value; after any other flag (-c, -e CODE, -o NAME) no argument can be told to be the script
+_INTERPRETER_FLAGS = {"sh": _SHELL_FLAGS, "bash": _SHELL_FLAGS, "dash": _SHELL_FLAGS, "zsh": _SHELL_FLAGS,
+                      "node": frozenset(), "ruby": frozenset(), "perl": frozenset()}
+_SCRIPT = re.compile(r"(?!-)(?!.*://)(?!.*:.*@)(?:[^\s=]*/[^\s=]*|[^\s=]+\.(?:py|sh|js|mjs|cjs|ts|rb|pl))")
+_PROGRAM = re.compile(r"[\w.+-]+:?")
+
+
+def command_words(argv):
+    """ARGV, with argv[0] split: a process that retitles itself (npm) puts its arguments there."""
+    return argv[0].split() + argv[1:] if argv[0] else []
+
+
+def program_name(argv):
+    """The program's name, or "" when what stands there could be an assignment, a URL or anything else with a secret."""
+    words = command_words(argv)
+    if not words or "=" in words[0] or "://" in words[0]:
+        return ""
+    name = os.path.basename(words[0])
+    return name if _PROGRAM.fullmatch(name) else ""
+
+
+def safe_cmdline(argv):
+    """What of a command line may be recorded. Its arguments may hold secrets, so this is an allowlist: the program's
+    name, an interpreter's script path or -m module, and the words in _SUBCOMMANDS (not one that follows a flag: it
+    may be that flag's value). Anything else is one "..." at the end. Cut to CMDLINE_MAX characters."""
+    words, program = command_words(argv), program_name(argv)
+    if not program:
+        return ""
+    kept, i = [program], 1
+    python = re.fullmatch(r"python[\d.]*", program)
+    flags = _PYTHON_FLAGS if python else _INTERPRETER_FLAGS.get(program)
+    if flags is not None:
+        while i < len(words) and words[i] in flags:
+            i += 1
+        if python and words[i:i + 1] == ["-m"] and re.fullmatch(r"[A-Za-z_][\w.]*", "".join(words[i + 1:i + 2])):
+            kept += words[i:i + 2]
+            i += 2
+        elif i < len(words) and _SCRIPT.fullmatch(words[i]):
+            kept.append(words[i])
+            i += 1
+        else:      # code on the command line, or a flag not known: none of the rest is looked at
+            i = len(words)
+    kept += [w for before, w in zip(words[i - 1:], words[i:]) if w in _SUBCOMMANDS and not before.startswith("-")]
+    if len(kept) < len(words):
+        kept.append("...")
+    said = "".join(c if c.isprintable() else " " for c in " ".join(kept))
+    return said if len(said) <= CMDLINE_MAX else said[:CMDLINE_MAX - 3] + "..."
+
+
+def holds_lock(pid, path):
+    """True when one of PID's descriptors has the flock on PATH: fdinfo lists a lock only when its open file holds it
+    (a waiter's does not). False for a process that is gone or another user's."""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fdinfo")
+    except OSError:
+        return False
+    return any("lock:" in info and lock_pid(path, info.replace("lock:", "")) is not None
+               for info in (read_text(f"/proc/{pid}/fdinfo/{fd}") for fd in fds))
+
+
+def fds_closed_to_us(pid):
+    """True when PID is live but its descriptors may not be listed (another user's, as under `sudo flock`)."""
+    try:
+        os.listdir(f"/proc/{pid}/fdinfo")
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def heir_pid(path):
+    """The oldest live process that holds the flock on PATH, or None. /proc/locks names whoever took the lock, which may
+    be gone: `exec 9>>LOCK; flock 9` leaves the script holding a lock under flock's dead pid. In a child PID namespace
+    (WSL) it then has no line for the lock at all; the holder's fdinfo still shows it."""
+    held = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if holds_lock(pid, path):
+            start = proc_start(pid)
+            if start is not None:      # None: it exited since the look
+                held.append((int(start), int(pid)))
+    return min(held)[1] if held else None
+
+
+def our_dir(path):
+    """True when PATH belongs to this user: a job directory is read only then."""
+    try:
+        return os.stat(path).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def printable(value):
+    """VALUE (from a job file or a process) as recorded: no control character or line break."""
+    return "".join(c for c in str(value or "") if c.isprintable())
+
+
 def describe_holder(path):
     """Who holds the lock at PATH, and for how long. A mutate-job says when it took the lock (its "locked" file);
-    for any other process only its run time is known. Its arguments are not printed: they may hold anything."""
+    for any other process only its run time is known, and what safe_cmdline() allows of its command line
+    (flock: the program name only)."""
     pid = lock_pid(path, read_text("/proc/locks"))
-    if pid is None:
-        return "an unknown process (/proc/locks names no holder)"
-    argv = read_text(f"/proc/{pid}/cmdline").split("\0")
-    held = None
+    foreign = False      # a holder closed to us is another user's: the job directory it names is that user's choice
+    if pid is None:      # no line: see heir_pid()
+        pid = heir_pid(path)
+        if pid is None:
+            if gate_waiting(path):
+                return "nobody: a gate job is waiting for it and goes first"
+            return "an unknown process (/proc/locks names no holder)"
+    elif not holds_lock(pid, path):      # the locker has exited, and its pid may be another process's by now
+        heir = heir_pid(path)
+        if heir is not None:
+            pid = heir
+        elif fds_closed_to_us(pid):      # nothing says the locker is gone, so it is described
+            foreign = True
+        else:
+            return f"a process (pid {pid})"
+    argv = read_text(f"/proc/{pid}/cmdline").rstrip("\0").split("\0")
+    held = command = None
     # Why: argv[2] == "_run" alone is not enough; another tool may take that argument, and load_spec would then read a job dir that is not ours.
-    if len(argv) > 3 and os.path.basename(argv[1]) == "mutate-job" and argv[2] == "_run":
+    if not foreign and len(argv) > 3 and os.path.basename(argv[1]) == "mutate-job" and argv[2] == "_run" and our_dir(argv[3]):
         spec = load_spec(argv[3])
-        what, cwd = f"mutate-job {spec.get('id') or os.path.basename(argv[3])}", spec.get("dir")
+        what, cwd = f"mutate-job {printable(spec.get('id') or os.path.basename(argv[3]))}", printable(spec.get("dir"))
         try:
             held = max(0.0, time.time() - float(read_text(jpath(argv[3], "locked"))))
         except ValueError:
             pass
     else:
-        what = os.path.basename(argv[0]) or "a process"
+        what = program_name(argv) or "a process"
+        command = safe_cmdline(argv) if what not in ("a process", "flock") else None
         try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
+            cwd = printable(os.readlink(f"/proc/{pid}/cwd"))
         except OSError:
             cwd = None
-    who = f"{what} (pid {pid}{f', in {cwd}' if cwd else ''})"
+    who = f"{what} (pid {pid}{f', in {cwd}' if cwd else ''}{f', cmd: {command}' if command else ''})"
     if held is not None:
         return f"{who}, held {age_text(held)}"
     age = proc_age(pid)
@@ -477,7 +679,7 @@ def run_with_cap(argv, cwd, env, out_path, err_path, cap, cancelled, grace, pidf
     names the run for a dead runner's cleanup."""
     end = time.monotonic() + cap
     with open(out_path, "w") as out, open(err_path, "w") as err:
-        proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err, env=env, start_new_session=True)
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=True)
         start = proc_start(proc.pid)
         if pidfile and start:
             write_atomic(pidfile, f"{proc.pid} {start}")
@@ -509,6 +711,11 @@ def run_with_cap(argv, cwd, env, out_path, err_path, cap, cancelled, grace, pidf
                 pass
             return (proc.wait() if rc is None else rc), True
         finally:
+            if proc.poll() is None:      # the caller is going (Ctrl-C): its own session never heard, so say it
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
             clear_pidfile(pidfile)
 
 
@@ -569,6 +776,36 @@ def shards_for(requested, entries, free):
     return max(1, from_mutate("effective_shards")(requested, entries, requested if free is None else free))
 
 
+_RAN_ON = re.compile(r"^mutbox: ran on (.+)$", re.M)      # mutbox run's own line once a job has started on a box
+
+
+_BOUNCES = (("no-free-box", re.compile(r"^mutbox: could not reach a free box(?![^\n]*` refused the job)", re.M)),
+            ("cannot-run", re.compile(r"^mutate: CMD.* could not run \(exit", re.M)),
+            ("baseline-timeout", re.compile(r"^mutate: baseline timed out", re.M)),
+            ("baseline-red", re.compile(r"^mutate: baseline red", re.M)))
+
+
+def bounce_of(words):
+    """Why a batch sent to the box ran here instead, from the box's words: "no-free-box" (every box busy or unreachable),
+    "cannot-run" (the command could not start there: a missing program), "baseline-timeout", "baseline-red" (the suite
+    fails there without the change), else "other". Counted to see what the boxes cannot take. Only a line mutbox or mutate
+    wrote itself counts: a sharded run's words also hold the suite's own output, which may say anything."""
+    for why, line in _BOUNCES:
+        if line.search(words):
+            return why
+    return "other"
+
+
+def box_note(words, why, box):
+    """What "boxNote" says of a batch the box bounced to this machine, written before anything runs here: the box's words, cut to 300 characters.
+    A red baseline there reads like the batch's own verdict ("nothing was caught; fix it and rerun"), so that advice goes
+    and a first line of its own says the box was skipped. bounce_of still finds mutate's line below it."""
+    if why != "baseline-red":
+        return tail(words, 300)
+    words = words.replace(", so nothing was caught; fix it and rerun", "")
+    return f"{box or 'the remote box'} skipped: the tests are red there without the change, so the batch was moved to this machine\n{tail(words, 300)}"
+
+
 _LOWERED = re.compile(r"^mutate: --shards (\d+) lowered to (\d+) \(free cores: \d+\)$", re.M)
 
 
@@ -591,18 +828,98 @@ def parse_unresolved(out):
 
 # ── files of one job ──────────────────────────────────────────────────────────
 
+def below_top(cwd):
+    """(git top, DIR's path below it): ("…/repo", "") at the top, ("…/repo", "web") in repo/web, None outside a git tree."""
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, text=True, capture_output=True)
+    if top.returncode or not top.stdout.strip():
+        return None
+    top = os.path.realpath(top.stdout.strip())
+    sub = os.path.relpath(os.path.realpath(cwd), top)
+    if sub == os.curdir:
+        return top, ""
+    return None if sub == os.pardir or sub.startswith(os.pardir + os.sep) else (top, sub)
+
+
+def lift_problem(entries, cwd):
+    """Why a batch given from a folder below the git top cannot be sent to the box lifted, or "" (at the top too)."""
+    placed = below_top(cwd)
+    if placed and placed[1]:
+        try:
+            lift_batch(entries, placed[1])
+        except ValueError as e:
+            return str(e)
+    return ""
+
+
 def use_box(cwd):
-    """Whether this run may go to the mutation box: not switched off, and DIR is the git top (mutbox reads the batch's paths from there)."""
+    """Whether this run may go to the mutation box: not switched off, and DIR is in a git tree. mutbox reads the batch's
+    paths from the git top, so a batch from a folder below it (a fleet repo's web/) is sent lifted: lift_batch."""
     if MUTBOX == "off" or not os.access(MUTBOX, os.X_OK):      # no mutbox beside this script: run here
         return False
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, text=True, capture_output=True)
-    return top.returncode == 0 and os.path.realpath(top.stdout.strip()) == os.path.realpath(cwd)
+    return below_top(cwd) is not None
+
+
+LIFTED_CMD = 'cd -- "$0" && exec "$@"'      # sh -c LIFTED_CMD SUB CMD...: the batch's shared command, run in the subfolder
+
+
+def lift_batch(entries, sub):
+    """The batch as the git top reads it: each file below SUB, each entry's own command run in SUB. An entry that is no
+    mutation (mutate --check has refused it by now) is passed on as it is. ValueError for a file that is absolute or climbs out of the folder: such a batch is not lifted."""
+    out = []
+    for n, e in enumerate(entries, 1):
+        if isinstance(e, dict) and isinstance(e.get("file"), str):
+            inside = os.path.normpath(e["file"])
+            if os.path.isabs(inside) or inside == os.pardir or inside.startswith(os.pardir + os.sep):
+                raise ValueError(f"entry {n}'s file {e['file']!r} is not below the folder the batch was given from")
+            e = {**e, "file": os.path.join(sub, e["file"])}
+            if isinstance(e.get("cmd"), str):
+                e["cmd"] = f"cd -- {shlex.quote(sub)} && {e['cmd']}"
+        out.append(e)
+    return out
+
+
+_VERDICT_HEAD = re.compile(r"(\d+)/\d+ [A-Z-]+ ")
+
+
+def unlift_text(text, entries, sub):
+    """The box's lines with each lifted file named as the caller named it. A verdict line changes only its own entry's
+    file, where the line names it (its OLD and NEW text are the caller's, untouched); any other line (the box's words about
+    a file) changes each lifted path that starts at a path boundary, in one pass (each loses the same folder, so their order is no matter)."""
+    names = [e["file"] if isinstance(e, dict) and isinstance(e.get("file"), str) else None for e in entries]
+    lifted = {os.path.join(sub, n): n for n in names if n}
+    if not lifted:
+        return text
+    anywhere = re.compile(r"(?<![\w./-])(?:%s)" % "|".join(re.escape(k) for k in lifted))
+
+    def one(line):
+        head = _VERDICT_HEAD.match(line)
+        if not head:
+            return anywhere.sub(lambda m: lifted[m.group(0)], line)
+        n = int(head.group(1))
+        name = names[n - 1] if 1 <= n <= len(names) else None
+        if not name:
+            return line
+        # past the "[id label] " tag, which may hold a "]" of its own, to this entry's file
+        found = re.match(r"(?:\[.*?\] )??%s:" % re.escape(os.path.join(sub, name)), line[head.end():])
+        if found:
+            end = head.end() + found.end() - 1
+            return line[:end - len(os.path.join(sub, name))] + name + line[end:]
+        return line
+    return "".join(one(line) for line in text.splitlines(keepends=True))
+
+
+def named_box():
+    """The setting that names mutbox's box, ranked as mutbox's transports() ranks them: "MUTBOX_TRANSPORT", "MUTBOX_HOSTS"
+    (a list with an entry in it) or "" for the default box."""
+    if os.environ.get("MUTBOX_TRANSPORT"):
+        return "MUTBOX_TRANSPORT"
+    return "MUTBOX_HOSTS" if any(h.strip() for h in os.environ.get("MUTBOX_HOSTS", "").split(",")) else ""
 
 
 def box_skip_note():
     """Why mutbox's default box cannot be there, or "" to try it. A box named by MUTBOX_TRANSPORT or
     MUTBOX_HOSTS is mutbox's to try, and so is a name a proxy resolves or a config `ssh -G` cannot read."""
-    if os.environ.get("MUTBOX_TRANSPORT") or any(h.strip() for h in os.environ.get("MUTBOX_HOSTS", "").split(",")):
+    if named_box():
         return ""
     try:
         cfg = subprocess.run(["ssh", "-G", "--", BOX_HOST], text=True, capture_output=True, timeout=30)
@@ -636,10 +953,15 @@ def box_answers():
     refused = other_home()
     if refused:
         return refused
-    if os.environ.get("MUTBOX_TRANSPORT") or any(h.strip() for h in os.environ.get("MUTBOX_HOSTS", "").split(",")):
+    if named_box():
         return ""
+    return port_answers(BOX_HOST)
+
+
+def port_answers(name):
+    """"" when the ssh port of the alias NAME takes a TCP connection or there is nothing this side can check, else why not."""
     try:
-        cfg = subprocess.run(["ssh", "-G", "--", BOX_HOST], text=True, capture_output=True, timeout=30)
+        cfg = subprocess.run(["ssh", "-G", "--", name], text=True, capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     opts = dict(line.split(" ", 1) for line in cfg.stdout.splitlines() if " " in line)
@@ -650,18 +972,61 @@ def box_answers():
         port = int(opts.get("port") or 22)
         socket.create_connection((host, port), timeout=5).close()
     except (OSError, ValueError, UnicodeError) as e:
-        return f"`ssh {BOX_HOST}` ({host}:{opts.get('port') or 22}) did not answer: {getattr(e, 'strerror', None) or e}"
+        return f"`ssh {name}` ({host}:{opts.get('port') or 22}) did not answer: {getattr(e, 'strerror', None) or e}"
     return ""
 
 
+def own_commit():
+    """The commit this mutate-job is from: HEAD of the checkout it is in, else the folder it is in when that is named for
+    a commit (a caller that pins one keeps it so), else "" (an install: nothing to compare a box with)."""
+    root = os.path.dirname(HERE)
+    dot = os.path.join(root, ".git")
+    if not os.path.exists(dot):
+        name = os.path.basename(root)
+        return name if re.fullmatch(r"[0-9a-f]{40}", name) else ""
+    try:      # --git-dir: a git hook's GIT_DIR must not answer for this checkout
+        p = subprocess.run(["git", "--git-dir", dot, "rev-parse", "--verify", "HEAD"], text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def first_listed_box():
+    """`where` with MUTBOX_HOSTS: mutbox's boxes in its order, each probed until one answers. An entry that is a whole
+    transport command cannot be checked without running it, so it counts as answering."""
+    refused = other_home()
+    if refused:
+        return {"runsOn": "local", "why": refused}
+    mutbox = runpy.run_path(os.path.join(HERE, "mutbox"))      # one parser of MUTBOX_HOSTS: the one `run` uses
+    try:
+        boxes = mutbox["transports"]()
+    except ValueError as e:
+        return {"runsOn": "local", "why": str(e)}
+    silent = []
+    for transport in boxes:
+        name = mutbox["box_name"](transport)
+        why = port_answers(name) if name != " ".join(transport) else ""
+        if not why:
+            found = {"runsOn": "mutbox", "why": "", "box": name}
+            pin = own_commit()
+            note = mutbox["commit_note"](transport, pin) if pin and name != " ".join(transport) else ""
+            if note:
+                found["boxVersion"] = f"{name}: {note}"
+            return found
+        silent.append(why)
+    return {"runsOn": "local", "why": "no listed box answered: " + "; ".join(silent)}
+
+
 def where(cwd):
-    """{"runsOn": "mutbox"|"local", "why"}: where a batch from cwd would run now."""
+    """{"runsOn": "mutbox"|"local", "why"}: where a batch from cwd would run now. With MUTBOX_HOSTS, "box" names the one."""
     if MUTBOX == "off":
         return {"runsOn": "local", "why": "MUTATE_JOB_MUTBOX=off"}
     if not os.access(MUTBOX, os.X_OK):
         return {"runsOn": "local", "why": f"no mutbox at {MUTBOX}"}
     if not use_box(cwd):
-        return {"runsOn": "local", "why": f"{cwd} is not its git top (mutbox reads the batch's paths from there)"}
+        return {"runsOn": "local", "why": f"{cwd} is not in a git working tree whose top is at or above it (mutbox ships one)"}
+    if named_box() == "MUTBOX_HOSTS":
+        return first_listed_box()
     why = box_skip_note() or box_answers()
     return {"runsOn": "local", "why": why} if why else {"runsOn": "mutbox", "why": ""}
 
@@ -673,6 +1038,153 @@ def cmd_where(argv):
     elif argv:
         return usage_error("where takes only --dir DIR")
     print(json.dumps(where(cwd)))
+    return 0
+
+
+STATS_MIN_TRIED = 10       # fewer batches that tried a box than this give no verdict
+STATS_MAX_BOUNCE = 20.0    # percent of them that may bounce
+STATS_SINCE_DAYS = float(KEEP_DAYS)     # the window: a job folder is kept that long
+
+
+def stats_of(root, since_days, now):
+    """The counts `stats` prints, from every result.json under ROOT whose job started in the last SINCE_DAYS days.
+    A batch tried a box when it ran on one or has a box's words in "boxNote" (a "mutbox skipped:" note is no try).
+    A bounce is such a batch that ran here: its reason is "bounce", or for a result older than that field what
+    bounce_of reads in the note ("unknown" when no rule matches)."""
+    got = {"batches": 0, "triedABox": 0, "ranOnABox": {}, "bounced": {}, "bouncedOff": {}, "local": 0, "died": 0, "queued": 0,
+           "jobsFolder": os.path.isdir(root),
+           "queuedMedianS": None, "reasonFromBoxNote": 0, "unreadable": 0, "datedByMtime": 0}
+    queued = []
+
+    def number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    def one_more(counts, key):
+        counts[key] = counts.get(key, 0) + 1
+
+    def bounce(reason, box):
+        one_more(got["bounced"], reason)
+        one_more(got["bouncedOff"], box)
+
+    for name in sorted(os.listdir(root)) if got["jobsFolder"] else ():
+        job_dir = os.path.join(root, name)
+        path = jpath(job_dir, "result.json")
+        if not name.startswith("j-"):
+            continue      # not a job folder
+        try:
+            try:
+                os.lstat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue      # no result yet: not a batch (a folder that cannot be entered is counted as unreadable)
+            mtime = os.stat(path).st_mtime
+            try:
+                started = load_spec(job_dir).get("started")
+            except (ValueError, AttributeError):
+                started = None
+            by_mtime = not number(started) or started > now      # a start time in the future dates nothing
+            if now - (mtime if by_mtime else started) > since_days * 86400:
+                continue
+            with open(path) as fh:
+                res = json.load(fh)
+            if not isinstance(res, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError):      # a folder, no permission, cut off, not JSON, not UTF-8 (a ValueError)
+            got["unreadable"] += 1
+            continue
+        got["batches"] += 1
+        got["datedByMtime"] += by_mtime
+        if number(res.get("queuedS")):
+            queued.append(res["queuedS"])
+        note = res.get("boxNote") if isinstance(res.get("boxNote"), str) else ""
+        box = res["box"] if isinstance(res.get("box"), str) and res["box"] else "unnamed"
+        if res.get("ranOn") == "mutbox":
+            one_more(got["ranOnABox"], box)
+        elif res.get("ranOn") != "local":
+            got["died"] += 1
+        elif isinstance(res.get("bounce"), str) and res["bounce"]:
+            bounce(res["bounce"], box)
+        elif note and not note.startswith("mutbox skipped:"):
+            why = bounce_of(note)
+            bounce("unknown" if why == "other" else why, box)
+            got["reasonFromBoxNote"] += 1
+        else:
+            got["local"] += 1
+    ran, bounced = sum(got["ranOnABox"].values()), sum(got["bounced"].values())
+    got["triedABox"] = ran + bounced
+    got["bouncedPct"] = round(100.0 * bounced / got["triedABox"], 1) if got["triedABox"] else None
+    got["queued"] = len(queued)
+    if queued:
+        queued.sort()
+        mid = len(queued) // 2
+        got["queuedMedianS"] = queued[mid] if len(queued) % 2 else round((queued[mid - 1] + queued[mid]) / 2, 1)
+    return got
+
+
+def cmd_stats(argv):
+    """Batches by box and by bounce reason over the last --since days (default 7), from this machine's job results.
+    Exit 1 when more than --max-bounce percent (default 20) of at least 10 batches that tried a box ran here instead;
+    exit 2 for anything else that goes wrong, so a 1 always means that."""
+    since, max_pct, as_json, i = STATS_SINCE_DAYS, STATS_MAX_BOUNCE, False, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            as_json = True
+        elif a in ("--since", "--max-bounce"):
+            try:
+                n = float(argv[i + 1])
+            except (IndexError, ValueError):
+                return usage_error(f"stats: {a} wants a number")
+            if not math.isfinite(n) or n < 0 or (a == "--max-bounce" and n > 100):
+                return usage_error(f"stats: {a} wants a number from 0" + (" to 100" if a == "--max-bounce" else ""))
+            if a == "--since":
+                since = n
+            else:
+                max_pct = n
+            i += 1
+        else:
+            return usage_error(f"stats: unknown argument {a!r} (--since DAYS, --json, --max-bounce PCT)")
+        i += 1
+    try:
+        got = stats_of(jobs_root(), since, time.time())
+    except OSError as e:
+        return usage_error(f"stats: cannot read the jobs folder: {e}")
+    tried, bounced = got["triedABox"], sum(got["bounced"].values())
+    share = 100.0 * bounced / tried if tried else 0.0      # the exact share, not the rounded "bouncedPct"
+    if tried < STATS_MIN_TRIED:
+        verdict = "too few to judge"
+    else:
+        verdict = "breach" if share > max_pct else "ok"
+    got.update(sinceDays=since, maxBouncePct=max_pct, verdict=verdict)
+    if as_json:
+        print(json.dumps(got))
+        return 1 if verdict == "breach" else 0
+    if not got["jobsFolder"]:
+        print("no jobs")
+        return 0
+
+    def parts(counts):
+        return ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    ran = sum(got["ranOnABox"].values())
+    print(f"{got['batches']} batches in the last {since:g} days; {tried} tried a box")
+    print(f"ran on a box: {ran}" + (f" ({parts(got['ranOnABox'])})" if ran else ""))
+    print(f"bounced: {bounced} of {tried}" + (f", {got['bouncedPct']}% ({parts(got['bounced'])})" if bounced else ""))
+    if set(got["bouncedOff"]) - {"unnamed"}:
+        print(f"bounced off: {parts(got['bouncedOff'])}")
+    print(f"ran here without trying a box: {got['local']}" + (f"; died: {got['died']}" if got["died"] else ""))
+    if got["queued"]:
+        print(f"queued for the heavy lock: {got['queued']}, median {got['queuedMedianS']:g} s")
+    for key, words in (("reasonFromBoxNote", "bounce reasons read from boxNote"), ("unreadable", "results unreadable"),
+                       ("datedByMtime", "results dated by mtime")):
+        if got[key]:
+            print(f"{got[key]} {words}")
+    if verdict == "breach":
+        digits = 1      # as many decimals as it takes to show the share over the limit: 20.05% over 20%, never 20.0%
+        while round(share, digits) <= max_pct and digits < 12:
+            digits += 1
+        print(f"BREACH: {round(share, digits)}% of the batches that tried a box bounced, over {max_pct:g}%")
+        return 1
+    print("ok" if verdict == "ok" else f"too few to judge: {tried} batches tried a box, under {STATS_MIN_TRIED}")
     return 0
 
 
@@ -721,11 +1233,42 @@ def place(path):
     return os.path.islink(path), os.path.realpath(os.path.dirname(os.path.abspath(path)))
 
 
-def git_status(cwd, paths=()):
-    """`git status --short`, limited to PATHS when given (the real tree is only at risk there)."""
-    r = subprocess.run(["git", "-C", cwd, "status", "--short"] + (["--"] + list(paths) if paths else []),
-                       text=True, capture_output=True)
-    return r.stdout if r.returncode == 0 else None
+def git_lines(cwd, *args):
+    """The stdout lines of `git -C CWD ARGS`, [] when it fails (not a git tree, no such file)."""
+    r = subprocess.run(["git", "-C", cwd, *args], text=True, capture_output=True)
+    return r.stdout.splitlines() if r.returncode == 0 else []
+
+
+def file_state(cwd, files):
+    """What FILES (the batch's, under CWD: the real tree is only at risk there) hold now, as one string: each one's place, mode
+    and content, the blobs the index has for it, and the blob its content would be staged as. Not `git status`, which a commit
+    made during the run changes, and which reads the same after an already uncommitted file is changed again. A file that is
+    missing, unreadable or not a regular file has no mode and content."""
+    state = []
+    for name in files:
+        path = os.path.join(cwd, name)
+        held = None
+        try:
+            mode = os.stat(path).st_mode
+            if stat.S_ISREG(mode):
+                with open(path, "rb") as fh:
+                    held = [mode, hashlib.sha256(fh.read()).hexdigest()]
+        except OSError:
+            pass
+        index = [line.split()[1] for line in git_lines(cwd, "ls-files", "-s", "--", name)]
+        state.append([name, list(place(path)), held, index, git_lines(cwd, "hash-object", "--", name) if held else []])      # git would open a FIFO, and wait
+    return json.dumps(state)
+
+
+def restored_since(before, cwd, files):
+    """Whether FILES are as they were when file_state read BEFORE, and nothing else is left staged for them: the index of
+    each holds what it held then, or what the file holds now (a commit or a `git add` made during the run). A BEFORE that
+    is not a file_state reads False."""
+    try:
+        old, new = json.loads(before), json.loads(file_state(cwd, files))
+        return len(old) == len(new) and all(a[:3] == b[:3] and b[3] in (a[3], b[4]) for a, b in zip(old, new))
+    except (ValueError, TypeError, IndexError):
+        return False
 
 
 def tail(text, n=300):
@@ -814,15 +1357,14 @@ def run_job_steps(job_dir):
     threading.Thread(target=lambda: stop_self(wait_until_gone(cwd, spec.get("wt"), watch_seconds(), state=noting_state(job_dir))), daemon=True).start()
     started = time.monotonic()
     files = batch_files(spec["entries"])
-    before = git_status(cwd, files)
-    write_atomic(jpath(job_dir, "before"), before or "")  # a dead runner's result is judged against this
+    before = file_state(cwd, files)
+    write_atomic(jpath(job_dir, "before"), before)  # a dead runner's result is judged against this
     res = {"file": spec["batch"], "total": 0, "caught": 0, "survived": 0, "notRun": 0, "unresolved": 0, "survivors": [], "reused": 0,
            "restored": True, "problem": "", "exit": 2, "job": spec["id"], "shards": spec["shards"],
            "shardsEffective": spec["shards"], "shardsNote": "", "timeoutS": None, "baselineS": None, "notRunLines": [], "unresolvedLines": [], "ranOn": "local"}
 
     def finish(code, problem=""):
-        after = git_status(cwd, files)
-        res["restored"] = before == after
+        res["restored"] = restored_since(before, cwd, files)
         res["wallS"] = round(time.monotonic() - started, 1)
         if cancelled:
             why = reaped[0] if reaped else read_text(jpath(job_dir, "reaped")).strip()      # the sweep leaves its reason in a file
@@ -834,6 +1376,7 @@ def run_job_steps(job_dir):
         res["exit"] = code
         if code != 3 and not res["restored"] and code in (0, 1):
             code = res["exit"] = 3
+        shutil.rmtree(jpath(job_dir, "copy"), True)      # before the result: whoever reads it must find the copy gone
         write_atomic(jpath(job_dir, "result.json"), json.dumps(res))
         return code
 
@@ -879,13 +1422,17 @@ def run_job_steps(job_dir):
             write_atomic(jpath(job_dir, "queued"), json.dumps({"lock": path, "since": behind[0]}))
             phase("queued")
 
-        lock = (None if cancelled else open(os.devnull)) if light else take_heavy_lock(cancelled, queued)
+        lock = (None if cancelled else open(os.devnull)) if light else take_heavy_lock(cancelled, queued, bulk, lambda: res.update(deferExpired=True))
         if behind:
             res["queuedS"] = round(res.get("queuedS", 0) + time.time() - behind[0], 1)
             res.setdefault("queuedBehind", behind[1])
         if lock is not None:
             write_atomic(jpath(job_dir, "locked"), str(time.time()))
         return lock
+
+    bulk = bool(spec.get("bulk"))
+    if bulk:
+        res["bulk"] = True
 
     # 1b. one heavy job at a time on the box: queue behind any other. A batch that finds the lock held and can go
     # to the mutation box goes there instead of queueing, with no
@@ -900,12 +1447,19 @@ def run_job_steps(job_dir):
     else:
         light, res["laneWhy"] = module_timings.lane(commands, module_timings.path_for(cwd))
     res["lane"] = "light" if light else "heavy"
-    lock = open(os.devnull) if light else try_heavy_lock()
+
+    def skip_note():
+        """Why this batch stays off the box, or "": a batch that cannot be lifted is decided here, before the lock route,
+        so it queues and times its baseline like any batch that runs here."""
+        unliftable = lift_problem(spec["entries"], cwd)
+        return f"mutbox skipped: {unliftable}; ran here" if unliftable else box_skip_note()
+
+    lock = open(os.devnull) if light else try_heavy_lock(bulk)
     if lock is not None:
         write_atomic(jpath(job_dir, "locked"), str(time.time()))      # when we got it: a queuer's note counts the holder's age from here
     else:      # another job holds it
         boxed = use_box(cwd)
-        skipped = box_skip_note() if boxed else ""
+        skipped = skip_note() if boxed else ""
         if boxed and not skipped:      # a box that is down: queue here at once, not after an ssh failure
             down = box_answers()
             skipped = f"mutbox skipped: {down}; ran here" if down else ""
@@ -966,6 +1520,7 @@ def run_job_steps(job_dir):
                     return finish(2, tail(f"baseline timed out{which} (infra, nothing tested): the test command was still running after {baseline_cap():g} s and was killed "
                                           f"(MUTATE_JOB_BASELINE_MAX sets the limit)", 600))
                 return None
+            res.pop("noTests", None)      # it speaks for this run alone: an earlier one's does not explain how this one ends
             base = run_baseline()
             code = capped_exit(base)
             if code is not None:
@@ -982,6 +1537,9 @@ def run_job_steps(job_dir):
             res["baselineS"] = round(time.monotonic() - t0, 1)
             if cancelled:
                 return finish(130)
+            output = _COLOR.sub("", base.stdout + "\n" + base.stderr)
+            if str(base.returncode) in _NO_TESTS.findall(output) and not _TEST_SUMMARY.search(output):
+                res["noTests"] = True      # the problem keeps only the output's end, and a run that passed has none
             linked = [f for f in files if place(os.path.join(cwd, f)) != places[f]]
             if linked:      # mutate would edit through the link, and the copy would carry it: stop before anything is mutated
                 return finish(3, tail(f"baseline{which}: the test command turned {', '.join(linked)} (or its directory) into a link; nothing was mutated", 600))
@@ -1053,12 +1611,25 @@ def run_job_steps(job_dir):
 
     if not box_known:
         boxed = use_box(cwd)
-        skipped = box_skip_note() if boxed else ""
+        skipped = skip_note() if boxed else ""
     if cancelled:      # during the check: ssh -G or the resolver can take a while, and no batch may start after it
         return finish(130)
     res["shardsEffective"] = most_shards      # until a run here, or mutate's own note, says fewer
+    # a batch from a folder below the git top goes to the box lifted to the top, in a copy: the run here keeps the caller's own
+    placed = below_top(cwd) if boxed and not skipped else None
+    box_dir, box_sub = placed if placed else (cwd, "")
+    box_batch, box_cmd = spec["batch"], cmd
+    if box_sub:
+        try:
+            lifted = lift_batch(spec["entries"], box_sub)
+        except ValueError as e:
+            skipped = f"mutbox skipped: {e}; ran here"
+        else:
+            box_batch = jpath(job_dir, "lifted.json")
+            write_atomic(box_batch, json.dumps(lifted))
+            box_cmd = ["sh", "-c", LIFTED_CMD, box_sub] + cmd if cmd else None
     local_argv = None if boxed and not skipped else local_plan()
-    box_argv = [MUTBOX, "run"] + link_args + shard_args + ["--timeout", str(timeout_s), spec["batch"]] + (["--"] + cmd if cmd else [])
+    box_argv = [MUTBOX, "run"] + link_args + shard_args + ["--timeout", str(timeout_s), box_batch] + (["--"] + box_cmd if box_cmd else [])
 
     # one deadline for the phase: a mutbox run that falls back to a local one shares it. With the lock held there is no baseline,
     # so the cap is built from HELD_CAP_TIMEOUT a mutation, not the box's 600 s guess (~5 h for 20 mutations)
@@ -1066,7 +1637,7 @@ def run_job_steps(job_dir):
     mutate_end = time.monotonic() + res["jobCapS"]
     job_capped = False      # set when a mutate run was stopped by the whole-job cap (not the baseline's own cap)
 
-    def run_mutate(argv):
+    def run_mutate(argv, run_in=None):
         # unbuffered: mutate writes to a file here, and `done` is read from the lines it has printed so far
         env = {**os.environ, "PYTHONUNBUFFERED": "1", **child_lock_env(), **cache_env}
         env.pop("MUTATE_BASELINES", None)      # this job's own baselines or none: mutate keeps cached timeouts by them
@@ -1074,7 +1645,7 @@ def run_job_steps(job_dir):
             env.pop("MUTATE_RECHECK_HOSTS", None)      # "off" keeps every run here, a re-check slot included
         if argv[0] == MUTATE and cache_env and own_baselines:      # not the box's run: it has neither cache nor baseline
             env["MUTATE_BASELINES"] = json.dumps(own_baselines)
-        rc, timed_out = run_with_cap(argv, run_dir, env, jpath(job_dir, "out"),
+        rc, timed_out = run_with_cap(argv, run_in or run_dir, env, jpath(job_dir, "out"),
                                      jpath(job_dir, "err"), max(0.0, mutate_end - time.monotonic()),
                                      cancelled, kill_grace(), jpath(job_dir, "mutate.pid"))
         nonlocal job_capped
@@ -1090,8 +1661,15 @@ def run_job_steps(job_dir):
         if lock is not None:
             lock.close()        # the box does the heavy work: other jobs here need not queue behind it
         box_from = time.monotonic()
-        rc = run_mutate(box_argv)
+        rc = run_mutate(box_argv, box_dir)
         box_used = time.monotonic() - box_from
+        if box_sub:      # the box names files from the git top, in its verdicts and in its own words: give them back as the caller named them
+            for stream in ("out", "err"):
+                write_atomic(jpath(job_dir, stream), unlift_text(read_text(jpath(job_dir, stream)), spec["entries"], box_sub))
+        box_err = read_text(jpath(job_dir, "err"))
+        named = _RAN_ON.findall(box_err)
+        if named:
+            res["box"] = named[-1]
         if not job_capped and rc in (2, MUTATE_BASELINE_TIMEOUT) and not parse_summary(read_text(jpath(job_dir, "out"))):
             # exit 2 (or 9, mutate's baseline killed by --timeout: the box's speed) with no summary: nothing ran on the box, either because it did not answer or because it refused (the
             # suite sees only PATH and LANG there, so one that is green here can be red there). The local baseline passed,
@@ -1099,7 +1677,10 @@ def run_job_steps(job_dir):
             if cancelled:      # cancelled during the box run: do not start the batch here
                 return finish(130)
             rc, res["ranOn"] = None, "local"
-            res["boxNote"] = tail(read_text(jpath(job_dir, "err")) or read_text(jpath(job_dir, "out")), 300)
+            # the box's own words: its stderr without mutbox's "ran on" line (that is "box"), else its stdout
+            words = _RAN_ON.sub("", box_err).strip() or read_text(jpath(job_dir, "out"))
+            res["bounce"] = bounce_of(words)
+            res["boxNote"] = box_note(words, res["bounce"], res.get("box"))
             queued_from = time.monotonic()
             lock = lock_the_box()
             if lock is None or cancelled:      # a cancel (SIGTERM to the group) can free the lock it was queued for: do not run the batch
@@ -1153,7 +1734,7 @@ def run_job_steps(job_dir):
             return finish(130)
         on = "mutbox" if res["ranOn"] == "mutbox" else "local mutate"
         limit = res["jobCapS"]
-        return finish(2 if before == git_status(cwd, files) else 3,
+        return finish(2 if restored_since(before, cwd, files) else 3,
                       tail(f"job timed out (infra, nothing tested): the {on} run was still going after {limit:g} s and was stopped "
                            f"({len(verdicts)} of {len(entries)} ran; MUTATE_JOB_CAP or --job-cap sets the limit)", 600))
     if summary:
@@ -1215,9 +1796,9 @@ def bury_dead_job(job_dir, pid):
     shutil.rmtree(jpath(job_dir, "copy"), True)          # the copy of a folder outside git, mutated file and all
     bfile = jpath(job_dir, "before")
     restored = True
-    if os.path.exists(bfile) and spec.get("dir"):
-        restored = read_text(bfile) == (git_status(spec["dir"], batch_files(spec.get("entries", []))) or "")
     gone = worktree_state(spec.get("dir", ""), spec.get("wt")) in ("gone", "replaced")
+    if os.path.exists(bfile) and spec.get("dir") and not gone:      # a gone tree has no file left changed: the batch ran in a throwaway copy
+        restored = restored_since(read_text(bfile), spec["dir"], batch_files(spec.get("entries", [])))
     cause = "job died: worktree gone, and its process is gone and left no result. last output: " if gone else "job died: its process is gone and left no result. last output: "
     res = {"file": spec.get("batch", ""), "total": 0, "caught": 0, "survived": 0, "notRun": 0, "unresolved": 0, "survivors": [], "reused": 0,
            "restored": restored, "exit": 2, "job": spec.get("id", ""), "shards": spec.get("shards", 1),
@@ -1330,7 +1911,8 @@ def cmd_gate(argv):
     limits = "--limits" in argv        # a flag with no value: taken out before parse_options
     link_env = "--link-env" in argv
     cache = "--cache" in argv
-    argv = [a for a in argv if a not in ("--limits", "--link-env", "--cache")]
+    bulk = "--bulk" in argv
+    argv = [a for a in argv if a not in ("--limits", "--link-env", "--cache", "--bulk")]
     try:
         o, pos = parse_options(argv, {"--cmd": ("cmd", str), "--dir": ("dir", str), "--shards": ("shards", int),
                                       "--timeout": ("timeout", float), "--max-wait": ("max_wait", float),
@@ -1385,7 +1967,7 @@ def cmd_gate(argv):
     job_dir = os.path.join(jobs_root(), job_id)
     os.makedirs(job_dir, mode=0o700)  # job.json holds the test command
     write_atomic(jpath(job_dir, "job.json"), json.dumps(
-        {"id": job_id, "batch": batch, "dir": cwd, "cmd": cmd, "shards": shards, "timeout": o.get("timeout"), "limits": limits, "link_env": link_env, "cache": cache, "job_cap": o.get("job_cap"),
+        {"id": job_id, "batch": batch, "dir": cwd, "cmd": cmd, "shards": shards, "timeout": o.get("timeout"), "limits": limits, "link_env": link_env, "cache": cache, "bulk": bulk or len(entries) > LIMIT_ENTRIES, "job_cap": o.get("job_cap"),
          "out": os.path.abspath(o["out"]) if o.get("out") else None,
          "entries": entries, "started": time.time(), "wt": worktree_id(cwd)}))
     p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", job_dir], start_new_session=True,
@@ -1506,6 +2088,7 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0 if argv else 2
+    os.environ.pop("CDPATH", None)     # a job's `cd web` goes to web below where it runs, as mutate's own commands do
     sub, rest = argv[0], argv[1:]
     if sub == "gate":
         return cmd_gate(rest)
@@ -1519,9 +2102,14 @@ def main(argv):
         return cmd_reap(rest)
     if sub == "where":
         return cmd_where(rest)
+    if sub == "stats":
+        try:
+            return cmd_stats(rest)
+        except Exception as e:      # a 1 from stats means a breach, so nothing else may end 1 (a traceback would)
+            return usage_error(f"stats: {type(e).__name__}: {e}")
     if sub == "_run" and len(rest) == 1:
         return run_job(rest[0])
-    return usage_error(f"unknown command {sub!r} (gate, wait, status, cancel, reap, where)")
+    return usage_error(f"unknown command {sub!r} (gate, wait, status, cancel, reap, where, stats)")
 
 
 if __name__ == "__main__":

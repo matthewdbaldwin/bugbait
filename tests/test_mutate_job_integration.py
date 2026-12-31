@@ -105,8 +105,13 @@ class TimeoutFromEffectiveShards(unit.TimeoutFromEffectiveShards):
     def test_a_held_lock_fallback_with_shards_is_sized_for_the_cores_here(self):
         """The lock was held, so the batch went to the box with no baseline here; the box did not take it, the baseline is timed
         here once the lock is free, and its timeout and cap are for the one worker this machine has idle, not the four asked for."""
-        unit.HeldLockGoesToTheBox.hold(self, 1)
-        j, _ = self.box('echo "mutbox: could not reach a free box" >&2\nexit 2\n', 1, "--max-wait", "40")
+        holder = unit.HeldLockGoesToTheBox.hold(self, 600)
+        unit.OnTheMutationBox.fake_mutbox(self, 'echo "mutbox: could not reach a free box" >&2\nexit 2\n')
+        self.env["MUTATE_FREE_CORES"] = "1"
+        job = self.last_json(self.job("gate", self.batch(self.entries(4)), "--shards", "4", "--max-wait", "0.1", *GREP_ALPHA))["job"]
+        unit.Waiting.until_phase(self, job, "queued", limit=120)
+        os.killpg(holder.pid, signal.SIGKILL)      # only once it is behind the lock
+        j = self.last_json(self.job("wait", job, "--max-wait", "120", timeout=150))
         self.assertEqual((j["ranOn"], j["shardsEffective"], j["timeoutS"], j["jobCapS"]), ("local", 1, 60, self.cap(4, 60)), j)
         self.assertIn("queuedS", j)      # it did wait for the held lock: this was the held route
 
@@ -319,9 +324,14 @@ class QueueNote(Base):
     def test_the_gate_call_that_queues_prints_it_too(self):
         first = self.holding_job()
         b = self.batch([self.mut("m1", "alpha", "ALPHA")], "second.json")
-        r = self.job("gate", b, "--max-wait", "2", *GREP_ALPHA)
-        self.assertEqual(r.returncode, 10, r.stdout + r.stderr)
-        self.assertIn(first, "".join(self.notes(r)), r.stderr)
+        p = subprocess.Popen([sys.executable, unit.JOB, "gate", b, "--max-wait", "90", *GREP_ALPHA], cwd=self.repo, env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        note = p.stderr.readline()      # blocks until it is said; a call that never says it ends at --max-wait
+        self.assertTrue(note.startswith("mutate-job: queued"), note)
+        self.assertIn(first, note)
+        self.assertIsNone(p.poll(), "the call ended instead of waiting on")
 
     def test_the_age_counts_from_when_the_holder_took_the_lock(self):
         first = self.holding_job()
@@ -362,6 +372,27 @@ class QueueNote(Base):
         note = self.notes(r)[0]
         self.assertRegex(note, rf"held by flock \(pid {p.pid}, in {self.repo}\), running \d+s; `heavy-lock who` says more$")
         self.assertNotIn("sleep", note)      # no argument of another process's command line: it may hold anything
+
+    def test_a_shell_script_holding_the_lock_on_its_own_fd_is_recorded_by_its_command_line(self):
+        # `exec 9>>LOCK; flock 9`: /proc/locks names the flock that has already exited, not the script
+        release = os.path.join(self.tmp.name, "release")
+        script = ('exec 9>>"$0"; flock 9; export API_TOKEN=hunter2secret; '
+                  f'while [ -d {self.tmp.name} ] && [ ! -e {release} ]; do sleep 0.1; done')
+        p = subprocess.Popen(["bash", "-c", script, self.env["HEAVY_LOCK"]], cwd=self.repo, start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(os.killpg, p.pid, signal.SIGKILL)
+        end = time.monotonic() + 30
+        while subprocess.run(["flock", "-n", self.env["HEAVY_LOCK"], "true"]).returncode == 0:
+            self.assertLess(time.monotonic(), end, "the script never took the lock")
+            time.sleep(0.05)
+        second = self.queued_job()
+        note = self.notes(self.job("wait", second, "--max-wait", "0.3"))[0]
+        open(release, "w").close()
+        res = self.last_json(self.job("wait", second, "--max-wait", "60"))
+        for said in (note, res["queuedBehind"]):
+            self.assertIn(f"bash (pid {p.pid}, in {self.repo}, cmd: bash ...)", said)
+            self.assertNotIn("flock 9", said)
+            self.assertNotIn("hunter2secret", said)
 
     def test_a_queue_for_the_fallback_after_the_box_names_the_holder(self):
         OnTheMutationBox.fake_mutbox(self, f'(flock {self.env["HEAVY_LOCK"]} sleep 3) >/dev/null 2>&1 &\n'
@@ -446,9 +477,10 @@ class QueueNote(Base):
         os.chmod(fake, 0o755)
         self.env["MUTATE_JOB_MUTATE"] = fake
         b = self.batch([self.mut("m1", "alpha", "ALPHA")], "second.json")
-        r1 = self.job("gate", b, "--max-wait", "3", *GREP_ALPHA)
+        second = self.last_json(self.job("gate", b, "--max-wait", "0.1", *GREP_ALPHA))["job"]
+        self.until_phase(second, "check")
+        r1 = self.job("wait", second, "--max-wait", "0.1")
         self.assertEqual((r1.returncode, self.last_json(r1)["phase"]), (10, "check"), r1.stdout + r1.stderr)
-        second = self.last_json(r1)["job"]
         with open(release, "w"):
             pass
         self.until_phase(second, "queued")
@@ -863,16 +895,18 @@ class JobCap(unit.JobCap):
 
     def test_a_cancel_that_arrives_after_the_cap_fired_is_still_a_cancel(self):
         """The cap has sent TERM and mutate is slow to stop when the cancel comes: cancel wins, exit 130."""
-        mark = os.path.join(self.tmp.name, "term.mark")
-        self.env["MUTATE_JOB_KILL_GRACE"] = "10"
-        self.fake_mutate(f"trap 'touch {mark}; sleep 0.5; exit 0' TERM\nsleep 300 &\nwait\n")
+        mark, go = os.path.join(self.tmp.name, "term.mark"), os.path.join(self.tmp.name, "go")
+        self.env["MUTATE_JOB_KILL_GRACE"] = "120"      # a limit, not a wait: mutate exits as soon as `go` appears
+        self.fake_mutate(f"trap 'touch {mark}; while [ -d {self.tmp.name} ] && [ ! -e {go} ]; do sleep 0.05; done; exit 0' TERM\n"
+                         "sleep 300 &\nwait\n")
         job = self.detached(cap="0.3")
-        end = time.monotonic() + 20
+        end = time.monotonic() + 60
         while not os.path.exists(mark) and time.monotonic() < end:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(mark), "the cap never fired")
-        self.job("cancel", job)
-        r = self.job("wait", job, "--max-wait", "20")
+        self.assertEqual(self.job("cancel", job).returncode, 0)      # sent while mutate is still stopping
+        open(go, "w").close()
+        r = self.job("wait", job, "--max-wait", "30")
         self.assertEqual((r.returncode, self.last_json(r)["problem"]), (130, "cancelled"), r.stdout + r.stderr)
 
     def test_a_mutbox_run_stopped_by_the_cap_is_not_rerun_here_even_when_it_exits_2_without_a_summary(self):
@@ -1129,28 +1163,38 @@ class WorktreeGone(unit.WorktreeGone):
 
 @own_tests_only
 class HeldLockGoesToTheBox(unit.HeldLockGoesToTheBox):
-    def test_with_the_box_off_a_held_lock_still_queues(self):
-        self.hold()
+    def until_queued(self, *args):
+        """Start a job and wait until it says it is queued; its id."""
         b = self.batch([self.mut("m1", "alpha", "ALPHA")])
-        r = self.job("gate", b, "--max-wait", "1", *GREP_ALPHA)
-        self.assertEqual(r.returncode, 10, r.stdout + r.stderr)
-        self.assertEqual(self.last_json(r)["phase"], "queued")
-        self.job("cancel", self.last_json(r)["job"])
+        job = self.last_json(self.job("gate", b, "--max-wait", "0.1", *args))["job"]
+        unit.Waiting.until_phase(self, job, "queued", limit=120)
+        return job
+
+    def assert_queues(self):
+        self.hold(600)
+        job = self.until_queued(*GREP_ALPHA)
+        r = self.job("wait", job, "--max-wait", "0.1")
+        self.assertEqual((r.returncode, self.last_json(r)["phase"]), (10, "queued"), r.stdout + r.stderr)
+        self.job("cancel", job)
+
+    def release_once_queued(self, *args):
+        """The lock is held until the job is queued for it, however long that takes, then freed; the finished job's `wait`."""
+        holder = self.hold(600)
+        job = self.until_queued(*args)
+        os.killpg(holder.pid, signal.SIGKILL)
+        return self.job("wait", job, "--max-wait", "120", timeout=150)
+
+    def test_with_the_box_off_a_held_lock_still_queues(self):
+        self.assert_queues()
 
     def test_with_no_host_for_the_box_a_held_lock_still_queues(self):
-        self.hold()
         NoHostForTheDefaultBox.fake_ssh(self, "hostname no-such-box.invalid")
         self.env.pop("MUTATE_JOB_MUTBOX")
-        b = self.batch([self.mut("m1", "alpha", "ALPHA")])
-        r = self.job("gate", b, "--max-wait", "1", *GREP_ALPHA)
-        self.assertEqual((r.returncode, self.last_json(r)["phase"]), (10, "queued"), r.stdout + r.stderr)
-        self.job("cancel", self.last_json(r)["job"])
+        self.assert_queues()
 
     def test_a_box_that_cannot_be_reached_then_queues_times_a_baseline_and_runs_here(self):
-        self.hold(2)
         OnTheMutationBox.fake_mutbox(self, 'echo "mutbox: could not reach a free box" >&2\nexit 2\n')
-        b = self.batch([self.mut("m1", "alpha", "ALPHA")])
-        r = self.job("gate", b, "--max-wait", "40", *self.counted())
+        r = self.release_once_queued(*self.counted())
         j = self.last_json(r)
         self.assertEqual((r.returncode, j["ranOn"], j["caught"], j["problem"]), (0, "local", 1, ""), r.stdout + r.stderr)
         self.assertEqual(self.local_runs(), 5)      # two baseline runs once the lock was free, then mutate's own, the mutation and the catch's unchanged rerun
@@ -1160,34 +1204,30 @@ class HeldLockGoesToTheBox(unit.HeldLockGoesToTheBox):
         self.assertIn("queuedS", j)
 
     def test_the_baseline_after_a_failed_box_run_still_holds_the_lock(self):
-        self.hold(1)
         lock, seen = self.env["HEAVY_LOCK"], os.path.join(self.tmp.name, "lock-state")
         OnTheMutationBox.fake_mutbox(self, 'echo "mutbox: could not reach a free box" >&2\nexit 2\n')
         cmd = f"if flock -n {lock} true; then echo free; else echo held; fi >> {seen}; grep -q alpha code.txt"
-        r = self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), "--max-wait", "40", "--cmd", cmd)
+        r = self.release_once_queued("--cmd", cmd)
         self.assertEqual(self.last_json(r)["ranOn"], "local", r.stdout + r.stderr)
         with open(seen) as fh:
             self.assertEqual(set(fh.read().split()), {"held"})
 
     def test_a_red_baseline_after_a_failed_box_run_is_the_problem(self):
-        self.hold(1)
         OnTheMutationBox.fake_mutbox(self, 'echo "mutbox: could not reach a free box" >&2\nexit 2\n')
-        r = self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), "--max-wait", "40", "--cmd", "grep -q gamma code.txt")
+        r = self.release_once_queued("--cmd", "grep -q gamma code.txt")
         j = self.last_json(r)
         self.assertEqual((r.returncode, j["ranOn"]), (2, "local"), r.stdout + r.stderr)
         self.assertIn("fails on the unchanged tree", j["problem"])
 
     def test_a_fallback_that_times_a_baseline_gets_a_cap_from_that_timeout(self):
-        self.hold(1)
         OnTheMutationBox.fake_mutbox(self, 'sleep 2\necho "mutbox: could not reach a free box" >&2\nexit 2\n')
-        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), "--max-wait", "40", *GREP_ALPHA))
+        j = self.last_json(self.release_once_queued(*GREP_ALPHA))
         self.assertEqual((j["ranOn"], j["timeoutS"]), ("local", 60), j)
         self.assertEqual(j["jobCapS"], math.ceil(1.5 * 60) + 300, j)      # from the baseline's 60 s (the floor), not the held route's 480 (the box run's time comes off the clock, not this figure)
 
     def test_the_fallback_gets_the_baselines_cap_less_the_box_run_not_what_was_left_of_the_held_cap(self):
-        self.hold(1)
         OnTheMutationBox.fake_mutbox(self, 'sleep 2\necho "mutbox: could not reach a free box" >&2\nexit 2\n')
-        j = self.last_json(self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), "--max-wait", "40", *GREP_ALPHA))
+        j = self.last_json(self.release_once_queued(*GREP_ALPHA))
         full = math.ceil(1.5 * 60) + 300
         self.assertLessEqual(j["fallbackCapS"], full - 2, j)      # the box run's 2 s came off the clock
         self.assertGreater(j["fallbackCapS"], full - 10, j)      # not the held cap's 480 less the box run
@@ -1198,17 +1238,14 @@ class HeldLockGoesToTheBox(unit.HeldLockGoesToTheBox):
         self.assertLessEqual(j["fallbackCapS"], j["jobCapS"] - 1, j)
 
     def test_a_default_box_whose_port_does_not_answer_queues_here_without_trying_ssh(self):
-        self.hold()
         self.env.pop("MUTATE_JOB_MUTBOX")
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
         s.close()
         NoHostForTheDefaultBox.fake_ssh(self, "hostname 127.0.0.1", f"port {port}")
-        r = self.job("gate", self.batch([self.mut("m1", "alpha", "ALPHA")]), "--max-wait", "1", *GREP_ALPHA)
-        self.assertEqual((r.returncode, self.last_json(r)["phase"]), (10, "queued"), r.stdout + r.stderr)
+        self.assert_queues()
         self.assertFalse(os.path.exists(self.tried))      # no ssh to a box that is down
-        self.job("cancel", self.last_json(r)["job"])
 
 
 class CachedTimeouts(Base):

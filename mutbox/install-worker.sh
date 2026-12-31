@@ -16,6 +16,8 @@
 #                     installed rule, with its ports, and loads it again for the worker's current uid.
 #   EGRESS_DENY_LOCAL_PORTS=8080,8081   with EGRESS=no-private: TCP ports closed to the worker on every address of the
 #                     box itself (services the box runs or publishes)
+#   BUGBAIT_COMMIT=SHA  the commit these files are from, for `mutate-job where` to compare with its caller's (unset: the
+#                     checkout's HEAD; a copy with no .git records none)
 #   DRY_RUN=1         print each action instead of doing it (MUTBOX_UID, default 1001, stands in for the user's uid)
 #
 # The worker user gets no sudo, no group of anyone else's, no token, agent or cloud key: the suites it runs come from PR
@@ -65,6 +67,24 @@ if [ -n "$DENY_PORTS" ]; then
   [[ "$DENY_PORTS" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4})*$ ]] || die "$BAD_PORTS${EGRESS_KEPT:+: $DENY_PORTS}"
   for port in ${DENY_PORTS//,/ }; do [ "$port" -le 65535 ] || die "$BAD_PORTS${EGRESS_KEPT:+: $DENY_PORTS}"; done
 fi
+
+# the commit the tools are from, for `mutbox worker-commit`
+COMMIT="${BUGBAIT_COMMIT:-}"
+[ -z "$COMMIT" ] || [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "BUGBAIT_COMMIT is not a 40-hex commit: $COMMIT"
+# .git is asked for first: without it git would answer with whatever repo holds this folder
+if [ -z "$COMMIT" ] && [ -e "$HERE/.git" ]; then COMMIT="$(git -C "$HERE" rev-parse --verify HEAD 2>/dev/null || true)"; fi
+record_commit() {
+  if [ -z "$COMMIT" ]; then
+    local why="not a checkout"
+    if [ -e "$HERE/.git" ]; then why="git could not read HEAD of $HERE"; fi
+    echo "install-worker: no commit to record ($why): set BUGBAIT_COMMIT, or \`mutate-job where\` cannot compare this box"
+  elif [ "$DRY" = 1 ]; then
+    echo "+ write $OPT/commit: $COMMIT"
+  else
+    printf '%s\n' "$COMMIT" > "$OPT/commit"
+    chmod 644 "$OPT/commit"
+  fi
+}
 
 # processes with uid $1 (real, effective or saved: a signal is allowed on any of them) outside that user's own systemd
 # slice: another service's, such as a container whose image runs as the same number. One "pid N: command" per line.
@@ -144,10 +164,12 @@ fi
 
 # 2. the tools, root-owned so the worker cannot change what it runs
 run install -d -o root -g root -m 755 "$OPT" "$OPT/bugbait"
+run rm -f "$OPT/commit"      # first: an install that stops half way, or has no commit, leaves no older one behind
 for tool in mutbox mutate mutbox-ssh; do run install -o root -g root -m 755 "$HERE/bin/$tool" "$OPT/$tool"; done
 # a module that a later version removed or renamed must not stay behind (a dry run prints the pattern, unexpanded)
 if [ "$DRY" = 1 ]; then echo "+ rm -f $OPT/bugbait/*.py"; else rm -f "$OPT"/bugbait/*.py; fi
 for module in "$HERE"/bugbait/*.py; do run install -o root -g root -m 644 "$module" "$OPT/bugbait/${module##*/}"; done   # mutate loads it from beside itself
+record_commit
 
 # 3. the state directory: the lock and the jobs (each job directory is made 700 by the worker)
 run install -d -o "$A" -g "$A" -m 755 "$STATE"

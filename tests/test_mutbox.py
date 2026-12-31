@@ -1,5 +1,6 @@
 """Tests for bin/mutbox: `mutbox run` ships the working tree to the mutation box and prints what
 `mutate --isolate --batch` prints; `mutbox worker` is the box's side and holds no keys of the caller's."""
+import io
 import json
 import math
 import os
@@ -7,6 +8,7 @@ import pwd
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -96,6 +98,22 @@ class Equivalence(MutboxBase):
         self.assertEqual(serial.returncode, 1, serial.stdout + serial.stderr)
         self.assertEqual((box.returncode, box.stdout), (serial.returncode, serial.stdout), box.stderr)
         self.assertEqual(box.stdout.splitlines()[-1], "5 caught, 1 survived, 0 not run")
+
+    def test_run_names_the_box_the_job_ran_on(self):
+        fake = os.path.join(self.tmp.name, "fakebin")      # ssh: box-a does not answer, box-b is the worker on this machine
+        os.makedirs(fake)
+        with open(os.path.join(fake, "ssh"), "w") as fh:
+            fh.write(f'#!/bin/sh\n[ "$1" = -- ] && shift\nhost=$1; shift\n[ "$host" = box-a ] && exit 255\nexec {sys.executable} {MUTBOX} "$@"\n')
+        os.chmod(os.path.join(fake, "ssh"), 0o755)
+        path = fake + os.pathsep + os.environ["PATH"]
+        r = self.box(self.entries(survive=()), env={"MUTBOX_TRANSPORT": "", "MUTBOX_HOSTS": "box-a", "PATH": path})
+        self.assertNotIn("mutbox: ran on", r.stderr)      # nothing ran, so nothing is named
+        r = self.box(self.entries(survive=()), env={"MUTBOX_TRANSPORT": "", "MUTBOX_HOSTS": "box-a,box-b", "PATH": path})
+        self.assertEqual((r.returncode, [ln for ln in r.stderr.splitlines() if "ran on" in ln]), (0, ["mutbox: ran on box-b"]), r.stderr)
+        r = self.box(self.entries(survive=()))
+        self.assertIn(f"mutbox: ran on {sys.executable} {MUTBOX} worker\n", r.stderr)
+        r = self.box(self.entries(survive=()), env={"MUTBOX_JOB_TOKEN": "0123456789abcdef" * 2})      # a re-check slot: its stderr is mutate's to read
+        self.assertNotIn("mutbox: ran on", r.stderr)
 
     def test_all_caught_exits_zero(self):
         r = self.box(self.entries(survive=()), "--shards", "2")
@@ -199,6 +217,100 @@ class Forwarding(MutboxBase):
         es = self.entries(cmd_for="test -f node_modules/dep/index.js")
         self.assertEqual(self.box(es, "--shards", "2", "--no-node-modules").returncode, 2)
         self.assertEqual(self.box(es, "--shards", "2").returncode, 1)
+
+    def test_a_nested_node_modules_goes_along_too(self):
+        self.write(".gitignore", "node_modules/\n")
+        self.write("node_modules/dep/index.js", "x\n")
+        self.write("web/node_modules/dep/index.js", "x\n")      # a fleet app: the suite runs as `cd web && npx vitest`
+        es = self.entries(survive=(), cmd_for="test -f web/node_modules/dep/index.js && test -f node_modules/dep/index.js")
+        r = self.box(es, "--shards", "2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1], "0 caught, 6 survived, 0 not run")
+
+    def test_the_root_node_modules_is_not_listed_as_a_nested_one(self):
+        """send adds the root one itself: listed again, its files would go into the tar twice."""
+        self.write(".gitignore", "node_modules/\n")
+        self.write("node_modules/dep/index.js", "x\n")
+        self.write("web/node_modules/dep/index.js", "x\n")
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("mutbox_script", MUTBOX)
+        spec = importlib.util.spec_from_loader("mutbox_script", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.nested_modules(self.repo), ["web/node_modules"])
+
+    def test_a_nested_node_modules_with_no_root_one_goes_along(self):
+        self.write(".gitignore", "node_modules/\n")
+        self.write("web/node_modules/dep/index.js", "x\n")
+        r = self.box(self.entries(survive=(), cmd_for="test -f web/node_modules/dep/index.js"))
+        self.assertEqual(r.stdout.splitlines()[-1:], ["0 caught, 6 survived, 0 not run"], r.stdout + r.stderr)
+
+    def test_no_node_modules_leaves_a_nested_one_behind(self):
+        self.write(".gitignore", "node_modules/\n")
+        self.write("web/node_modules/dep/index.js", "x\n")
+        es = self.entries(cmd_for="test -f web/node_modules/dep/index.js")
+        self.assertEqual(self.box(es, "--no-node-modules").returncode, 2)
+        self.assertEqual(self.box(es).returncode, 1)
+
+    def test_a_nested_node_modules_linked_out_of_the_tree_stays_here(self):
+        outside = os.path.join(self.tmp.name, "elsewhere", "node_modules")
+        os.makedirs(os.path.join(outside, "dep"))
+        self.write(".gitignore", "node_modules\n")
+        self.write("web/keep.txt", "k\n")
+        os.symlink(outside, os.path.join(self.repo, "web", "node_modules"))
+        r = self.box(self.entries(survive=(), cmd_for="test -f web/keep.txt && test ! -e web/node_modules && test ! -L web/node_modules"))
+        self.assertEqual(r.stdout.splitlines()[-1:], ["0 caught, 6 survived, 0 not run"], r.stdout + r.stderr)
+
+    def run_from_a_copy(self, es, *flags):
+        """`mutbox run` from a clone of the repo: the tree of one of mutate's re-check slots, with nothing git ignores in it."""
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        copy = os.path.join(self.tmp.name, "copy")
+        subprocess.run(["git", "clone", "-q", self.repo, copy], check=True)
+        e = {**os.environ, "MUTBOX_STATE": self.state, "MUTBOX_TRANSPORT": f"{sys.executable} {MUTBOX} worker"}
+        return subprocess.run([sys.executable, MUTBOX, "run", *flags, self.spec(es)], cwd=copy, env=e, text=True,
+                              capture_output=True, timeout=180)
+
+    def test_a_run_from_a_copy_sends_the_nested_ones_of_the_tree_it_names(self):
+        """mutate gives a re-check slot --node-modules TOP/node_modules and --nested-from TOP."""
+        self.write(".gitignore", "node_modules/\n")
+        self.write("node_modules/dep/index.js", "x\n")
+        self.write("web/node_modules/dep/index.js", "x\n")
+        es = self.entries(survive=(), cmd_for="test -f web/node_modules/dep/index.js && test -f node_modules/dep/index.js")
+        r = self.run_from_a_copy(es, "--node-modules", os.path.join(self.repo, "node_modules"), "--nested-from", self.repo)
+        self.assertEqual(r.stdout.splitlines()[-1:], ["0 caught, 6 survived, 0 not run"], r.stdout + r.stderr)
+
+    def test_a_run_from_a_copy_sends_the_nested_ones_of_a_tree_with_no_top_one(self):
+        self.write(".gitignore", "node_modules/\n")
+        self.write("web/node_modules/dep/index.js", "x\n")
+        r = self.run_from_a_copy(self.entries(survive=(), cmd_for="test -f web/node_modules/dep/index.js"), "--nested-from", self.repo)
+        self.assertEqual(r.stdout.splitlines()[-1:], ["0 caught, 6 survived, 0 not run"], r.stdout + r.stderr)
+
+    def test_node_modules_from_a_folder_outside_any_git_tree_is_still_sent(self):
+        """--node-modules alone says nothing of nested ones: its folder need not be in a git working tree."""
+        loose = os.path.join(self.tmp.name, "loose", "node_modules")
+        os.makedirs(os.path.join(loose, "dep"))
+        r = self.box(self.entries(survive=(), cmd_for="test -d node_modules/dep"), "--node-modules", loose)
+        self.assertEqual(r.stdout.splitlines()[-1:], ["0 caught, 6 survived, 0 not run"], r.stdout + r.stderr)
+
+    def test_nested_from_wants_the_top_of_a_git_working_tree(self):
+        self.write("sub/keep.txt", "k\n")
+        loose = os.path.join(self.tmp.name, "loose")
+        os.makedirs(loose)
+        for given in (os.path.join(self.tmp.name, "missing"), loose, os.path.join(self.repo, "sub")):
+            r = self.box(self.entries(), "--nested-from", given)
+            self.assertEqual(r.returncode, 2, given)
+            self.assertIn("--nested-from wants the top of a git working tree", r.stderr)
+            self.assertIn("nothing was sent", r.stderr)
+
+    def test_a_nested_node_modules_linked_inside_the_tree_goes_as_a_link(self):
+        self.write(".gitignore", "node_modules\n")
+        self.write("node_modules/dep/index.js", "x\n")
+        self.write("web/keep.txt", "k\n")
+        os.symlink("../node_modules", os.path.join(self.repo, "web", "node_modules"))
+        r = self.box(self.entries(survive=(), cmd_for="test -L web/node_modules && test -f web/node_modules/dep/index.js"))
+        self.assertEqual(r.stdout.splitlines()[-1:], ["0 caught, 6 survived, 0 not run"], r.stdout + r.stderr)
 
     def test_node_modules_is_not_in_the_boxs_commit(self):
         self.write("node_modules/dep/index.js", "x\n")      # no .gitignore: git would list it
@@ -923,11 +1035,19 @@ class JobFolderBudget(MutboxBase):
         calls = []
         m.clean_old = lambda jobs: calls.append("age")
         m.make_room = lambda jobs: calls.append("size") or "refused: stop here"
-        old = dict(os.environ)
+        stream = io.BytesIO()      # the request, which the worker reads before it makes room
+        with tarfile.open(fileobj=stream, mode="w|") as tar:
+            info = tarfile.TarInfo(".mutbox-request.json")
+            info.size = 2
+            tar.addfile(info, io.BytesIO(b"{}"))
+        stream.seek(0)
+        old, stdin = dict(os.environ), sys.stdin
         os.environ["MUTBOX_STATE"] = self.state
+        sys.stdin = io.TextIOWrapper(stream)
         try:
             self.assertEqual(m.worker([]), 2)
         finally:
+            sys.stdin = stdin
             os.environ.clear()
             os.environ.update(old)
         self.assertEqual(calls, ["age", "size"])

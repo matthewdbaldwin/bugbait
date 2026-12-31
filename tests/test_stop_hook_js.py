@@ -101,7 +101,11 @@ class Survivors(Js):
         r = self.hook()
         self.assertEqual((r.out or {}).get("decision"), "block", self.diagnose(r))
         self.assertIn("(run: cd web && CI=true node_modules/.bin/vitest run lib/calc.test.ts)", r.out["reason"])
-        self.assertEqual(self.ran(), ["vitest web true run lib/calc.test.ts"])     # vitest, though jest is there too
+        plain, *coverage = self.ran()
+        self.assertEqual(plain, "vitest web true run lib/calc.test.ts")     # vitest, though jest is there too
+        self.assertTrue(coverage, "the lifted command was not narrowed")     # its coverage map runs from web too
+        for line in coverage:
+            self.assertTrue(line.startswith(plain + " --coverage.enabled "), line)
 
     def test_the_checkout_is_left_as_it_was(self):
         before = base.sh("git", "status", "--short", cwd=self.repo).stdout
@@ -166,6 +170,11 @@ class Choosing(Js):
         r = self.hook()
         self.assertSkipped(r, "no-test", "(4 under e2e/ or integration/ left out)")
         self.assertEqual(self.ran(), [])
+
+    def test_a_file_in_a_feature_folder_such_as_crm_integration_is_checked(self):
+        os.remove(os.path.join(self.repo, "tests", "calc.test.js"))
+        self.make("crm-integration/calc.test.js", "import { add } from '../src/calc';\n")
+        self.assertEqual(self.chosen(), ["crm-integration/calc.test.js"])
 
     def test_a_vitest_path_that_would_also_pick_an_integration_test_is_left_out(self):
         self.package(".", "vitest")
@@ -237,6 +246,80 @@ class Skips(Js):
         self.assertSkipped(self.hook(), "not-imported", "the tests do not run the copy of src/calc.js")
 
 
+class NoTests(Js):
+    """A runner that finds no tests in the files it was given. The stand-ins print what jest 30 and vitest 5 print."""
+
+    JEST = ("printf '\\033[1mNo tests found, exiting with code %d\\033[22m\\n'\n"
+            "printf '  testMatch: **/*.spec.js - 0 matches\\n%.0s' 1 2 3 4 5 6 7 8\n"
+            "exit %d\n")
+    VITEST = ("printf '\\033[31mNo test files found, exiting with code %d\\n\\033[39m\\n' >&2\n"
+              "printf 'exclude:  **/node_modules/**, **/.git/**\\n%.0s' 1 2 3 4 5 6 7 8 >&2\n"
+              "exit %d\n")
+
+    def finds_none(self, runner, stand_in, code):
+        self.package(".", runner)
+        self.tool(".", runner, stand_in.replace("%d", str(code)))
+        self.assertSkipped(self.hook(), "no-tests", "no mutants run for src/calc.js: its test command ran no tests")
+        self.assertIsNotNone(self.hook().out)             # not checked: said again
+        self.assertEqual(self.log_rows()[-1]["outcome"], "already-checked")
+
+    def test_jest_that_finds_no_tests(self):
+        self.finds_none("jest", self.JEST, 1)
+
+    def test_vitest_that_finds_no_tests(self):
+        self.finds_none("vitest", self.VITEST, 1)
+
+    def test_jest_set_to_pass_with_no_tests(self):
+        self.finds_none("jest", self.JEST, 0)
+
+    def test_vitest_set_to_pass_with_no_tests(self):
+        self.finds_none("vitest", self.VITEST, 0)
+
+    def test_a_failing_test_that_only_mentions_the_words_is_still_a_red_baseline(self):
+        self.tool(".", "jest", "echo 'expected: No tests found, exiting with code 1'\nexit 1\n")
+        r = self.hook()
+        self.assertSkipped(r, "baseline-red", "no mutants run for src/calc.js: baseline")
+
+    FIRST_RUN_FINDS_NONE = ('n="$FAKE_DIR/runs"; echo >> "$n"\n'
+                            'if [ "$(wc -l < "$n")" -eq 1 ]; then echo "No tests found, exiting with code 0"; exit 0; fi\n')
+
+    def red(self, stand_in, runner="jest", env=None):
+        self.package(".", runner)
+        self.tool(".", runner, stand_in)
+        self.assertSkipped(self.hook(env=env), "baseline-red", "no mutants run for src/calc.js: baseline")
+
+    def test_a_second_baseline_run_that_crashes_is_a_red_baseline(self):
+        self.red(self.FIRST_RUN_FINDS_NONE + "echo 'TypeError: boom'\nexit 1\n")
+
+    def test_an_exit_code_other_than_the_one_in_the_line_is_a_red_baseline(self):
+        self.red("echo 'No tests found, exiting with code 0'\nexit 1\n")
+
+    def test_the_line_followed_by_more_on_it_is_a_red_baseline(self):
+        self.red("echo 'No tests found, exiting with code 1 is what was expected'\nexit 1\n")
+
+    def test_the_line_ahead_of_a_jest_summary_is_a_red_baseline(self):
+        self.red("printf 'No tests found, exiting with code 1\\n'\n"
+                 "printf '\\033[1mTests:       \\033[22m1 failed, 1 total\\n' >&2\nexit 1\n")
+
+    def test_the_line_ahead_of_a_vitest_summary_is_a_red_baseline(self):
+        self.red("printf 'No test files found, exiting with code 1\\n'\n"
+                 "printf '\\033[2m      Tests \\033[22m 1 failed (1)\\n'\nexit 1\n", runner="vitest")
+
+    def test_the_line_ahead_of_a_vitest_file_summary_alone_is_a_red_baseline(self):
+        self.red("printf 'No test files found, exiting with code 1\\n'\n"
+                 "printf '\\033[2m Test Files \\033[22m 1 failed (1)\\n\\033[2m      Tests \\033[22m no tests\\n'\nexit 1\n",
+                 runner="vitest")
+
+    # a file that declares no test is broken, not absent: it stays a red baseline
+    def test_jest_on_a_file_that_declares_no_test_is_a_red_baseline(self):
+        self.red("printf '  \u25cf Test suite failed to run\\n\\n    Your test suite must contain at least one test.\\n\\n'\n"
+                 "printf 'Test Suites: 1 failed, 1 total\\nTests:       0 total\\n'\nexit 1\n")
+
+    def test_vitest_on_a_file_that_declares_no_test_is_a_red_baseline(self):
+        self.red("printf 'Error: No test suite found in file /repo/tests/calc.test.js\\n'\n"
+                 "printf ' Test Files  1 failed (1)\\n      Tests  no tests\\n'\nexit 1\n", runner="vitest")
+
+
 class Rules(unittest.TestCase):
     """bugbait/jshook.py on a tree of files, with no hook around it."""
 
@@ -276,11 +359,32 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.find("src/calc.js")[0],
                          ["src/zz.test.js", "src/b/e.test.js", "src/c/f.test.js", "src/a/b/c/d.test.js"])
 
-    def test_any_folder_with_e2e_or_integration_as_a_word_is_left_out(self):
-        for path in ("tests/db-integration/x.test.js", "crm-integration/src/client.test.js", "__integration__/x.test.js",
-                     "apps/web-e2e/x.test.js"):
+    def test_a_test_folder_named_with_e2e_or_integration_is_left_out(self):
+        for path in ("tests/db-integration/x.test.js", "__integration__/x.test.js", "apps/web-e2e/x.test.js"):
             self.assertTrue(self.js.left_out(path), path)
         self.assertFalse(self.js.left_out("src/integrations/x.test.js"))
+
+    def test_a_feature_folder_with_integration_in_its_name_keeps_its_tests(self):
+        for path in ("crm-integration/src/client.test.js", "crm-integration/client.spec.ts",
+                     "src/payment_integration/__tests__/pay.js", "Integration-Hub/x.test.js"):
+            self.assertFalse(self.js.left_out(path), path)
+
+    def test_an_integration_folder_of_tests_is_still_left_out(self):
+        for path in ("integration/x.test.js", "tests/db-integration/x.test.js", "test/api/db-integration/x.test.js",
+                     "__tests__/crm-integration/x.test.js", "spec/crm-integration/x.test.js",
+                     "test/crm-integration/x.test.js", "testing/crm-integration/x.test.js", "specs/crm-integration/x.test.js",
+                     "tests/unit/crm-integration/x.test.js", "integration-tests/x.test.js",
+                     "crm-integration-tests/x.test.js", "crm-integration/tests/integration/x.test.js",
+                     "crm-integration/x.integration.test.js", "crm-integration/e2e/x.test.js"):
+            self.assertTrue(self.js.left_out(path), path)
+
+    def test_db_integration_and_api_integration_folders_are_left_out_wherever_they_sit(self):
+        for path in ("db-integration/x.test.js", "api-integration/x.test.js", "apps/API_Integration/src/x.test.js",
+                     "services/db-integration/__tests__/x.js",
+                     "integration-db/x.test.js", "integration_db/x.test.js", "integration-api/x.test.js"):
+            self.assertTrue(self.js.left_out(path), path)
+        for path in ("payment-api-integration/x.test.js", "crm-db-integration/x.test.js"):
+            self.assertFalse(self.js.left_out(path), path)
 
     def test_an_alias_reaches_the_package_root_or_its_src(self):
         self.make("tests/a.test.js", "import '@/calc';\n")
@@ -332,6 +436,42 @@ class Canary(unittest.TestCase):
         started = time.time()
         self.assertEqual(jshook.with_canary(text), jshook.CANARY + text)
         self.assertLess(time.time() - started, 1)
+
+
+class ModelFails(Js):
+    """A model that fails on a TypeScript diff with operator sites: mutation-propose writes those mutants and exits 0,
+    and the hook still says the model failed."""
+
+    def source(self, text="export const f = (a) => a ?? 1;\n", caught=True):
+        os.remove(os.path.join(self.repo, "src", "calc.js"))
+        self.package(".", "jest", source="src/calc.ts")
+        self.tool(".", "jest", '! grep -qE "bugbait canary%s" src/calc.ts\n' % (r"|\|\|" if caught else ""))
+        self.make("src/calc.ts", "export const f = (a) => a;\n")
+        self.make("tests/calc.test.js", "import { f } from '../src/calc';\n")
+        self.commit()
+        self.make("src/calc.ts", text)
+        self.reply("I could not think of any mutants, sorry.")
+
+    def test_caught_operator_mutants_do_not_read_as_all_clean(self):
+        self.source()
+        r = self.hook()
+        self.assertAllowed(r, "mutation-propose could not run for src/calc.ts")
+        self.assertNotIn("were caught", r.out["systemMessage"])
+        self.assertEqual(self.outcomes(), ["propose-failed"], self.diagnose(r))
+        self.assertEqual(self.log_rows()[-1]["mutants"], 1)
+
+    def test_surviving_operator_mutants_block_and_the_failure_is_still_said(self):
+        self.source(caught=False)
+        r = self.hook()
+        self.assertEqual((r.out or {}).get("decision"), "block", self.diagnose(r))
+        self.assertIn("?? 1; -> || 1;", r.out["reason"])
+        self.assertIn("mutation-propose could not run for src/calc.ts", r.out["systemMessage"])
+        self.assertEqual(self.outcomes(), ["propose-failed", "survived"])
+
+    def test_a_failed_part_counts_as_unanswered(self):
+        self.source("".join("export const g%d = (a) => a ?? %d;  // %s\n" % (i, i, "x" * 200) for i in range(120)))
+        r = self.hook()
+        self.assertIn("the model saw 0 of 2 parts", (r.out or {}).get("systemMessage", ""), self.diagnose(r))
 
 
 if __name__ == "__main__":

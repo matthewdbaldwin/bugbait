@@ -39,7 +39,13 @@ for the wrong reason. When a PROVEN run's output holds SyntaxError, ImportError,
 `error collecting` or the like, `prove` prints `WARN: mutant fails to load` and lists it under `warnings`. The exit stays 0:
 this is a text match, so a test that asserts on those words can trip it.
 
-Limits. Without `--timeout`, a signal restores `FILE` but the test's child process may keep running; pass `--timeout` (it
-runs `CMD` in its own process group and kills the group) when you need it gone. A test file that exists but holds no tests is judged by your runner's
+Limits. A signal that stops `prove` restores `FILE` and ends `CMD` with what it started (exceptions at the end): it has 2 s
+(`MUTATE_STOP_GRACE`) to clean up, then gets SIGKILL. Without `--timeout` `CMD` stays in `prove`'s process group, so Ctrl-C
+reaches it from the terminal and it can read `/dev/tty`. With `--timeout` it runs in its own session: it cannot open
+`/dev/tty`, and Ctrl-C is passed on to it. An edit made to `FILE` during those seconds does not stay: the original
+goes back, and the edited copy is saved as `<saved original>.*.rewritten`, with both paths named on stderr. If that copy cannot
+be read or saved, `FILE` is left edited and the exit is 3. Not covered: SIGKILL of
+`prove` itself; with `--timeout`, a descendant that starts a session of its own; without it, one started with `env -i` or
+that overwrites its own environment area, when the signal reaches `prove` alone. A test file that exists but holds no tests is judged by your runner's
 exit code, and some runners exit 0 for it: pass `CMD` the selector of the one test you mean. The run mutates the file in
 place, so do not run a full suite on the same tree at the same time.

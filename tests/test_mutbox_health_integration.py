@@ -1,5 +1,8 @@
 """`mutbox health` against a real worker started on this machine as the transport (no ssh): the smoke fixture really is
-CAUGHT by `mutate` on the box, and a real process left in a removed job folder is counted through the real /proc."""
+CAUGHT by `mutate` on the box, and a real process left in a removed job folder is counted through the real /proc.
+The time-limit tests that sleep and end a box are here too, with test_mutbox_health's fake box."""
+import contextlib
+import functools
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -18,10 +21,23 @@ os.environ["MUTATE_FREE_CORES"] = "64"      # the worker forwards this box's sha
 os.environ["MUTBOX_ALLOW_OTHER_HOME"] = "1"      # under a temporary HOME mutbox would refuse this local box
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # git_scrub, beside this file
 import git_scrub  # noqa: E402
+from test_mutbox_health import HealthBase  # noqa: E402
 git_scrub.scrub()  # an inherited GIT_DIR would send this module's git into that repo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MUTBOX = os.path.join(ROOT, "bin", "mutbox")
+
+
+def needs_node(test):
+    """Skip a test that runs Node where there is none; REQUIRE_NODE=1 (CI sets it) turns the skip into a failure."""
+    @functools.wraps(test)
+    def run(self):
+        if not shutil.which("node"):
+            if os.environ.get("REQUIRE_NODE"):
+                self.fail("REQUIRE_NODE is set and there is no node on PATH")
+            self.skipTest("needs node on PATH")
+        return test(self)
+    return run
 
 
 class RealWorker(unittest.TestCase):
@@ -39,9 +55,13 @@ class RealWorker(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
         return r, json.loads(r.stdout)["hosts"][0]
 
-    def test_a_healthy_worker_passes_all_three_and_the_smoke_mutant_is_really_caught(self):
+    def test_a_healthy_worker_passes_its_checks_and_the_smoke_mutants_are_really_caught(self):
         r, host = self.health()
-        self.assertEqual((r.returncode, host["ok"]), (0, True), r.stdout + r.stderr)
+        if shutil.which("node"):
+            self.assertEqual((r.returncode, host["ok"]), (0, True), r.stdout + r.stderr)
+            self.assertEqual(host["node"], {"ok": True, "status": "ok", "detail": "Node smoke mutant CAUGHT"})
+        else:      # the other three are checked on a machine without node too
+            self.assertEqual((r.returncode, host["node"]["detail"]), (1, "node not found"), r.stdout + r.stderr)
         self.assertEqual((host["liveness"]["status"], host["liveness"]["verdict"]), ("ok", "CAUGHT"))
         self.assertEqual((host["stale"]["count"], host["disk"]["status"]), (0, "ok"))
         self.assertGreater(host["disk"]["cap_bytes"], 0)
@@ -145,6 +165,54 @@ class WorkerSmoke(BoxBase):
         self.assertIn(b"1/1 CAUGHT", r.stdout)
         self.assertIn(b"smoke.py", r.stdout)
         self.assertEqual(os.listdir(self.jobs), ["other"])
+
+    @needs_node
+    def test_the_node_fixture_is_caught_too_after_the_first_and_the_exit_code_is_the_first_jobs(self):
+        r = self.run_box("worker-smoke")
+        lines = r.stdout.decode().splitlines()
+        self.assertEqual((r.returncode, lines[-1]), (0, "node-smoke: ok"), r.stderr)
+        self.assertRegex(lines[1], r"^1/1 CAUGHT smoke\.py")      # where a mutbox from before the Node job reads its verdict
+        self.assertEqual(sum(ln.startswith("1/1 ") for ln in lines), 1)
+        self.assertEqual(os.listdir(self.jobs), ["other"])
+
+    @needs_node
+    def test_the_node_fixture_needs_its_dependency_from_node_modules(self):
+        m = load()
+        m.NODE_SMOKE = {k: v for k, v in m.NODE_SMOKE.items() if "node_modules" not in k}
+        job = os.path.join(self.tmp.name, "job")
+        os.makedirs(os.path.join(job, "tmp"))
+        env = {"PATH": os.environ["PATH"], "HOME": job, "TMPDIR": os.path.join(job, "tmp"), "CI": "1",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+        lock = os.open(os.path.join(self.tmp.name, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, lock)
+        os.set_inheritable(lock, True)
+        self.assertRegex(m.node_smoke(job, env, 120.0, lock), r"^fail: exit 2: ")      # a red baseline, never "ok"
+        with open(os.path.join(job, "node-out")) as fh:      # the baseline is what was red, and mutate's stderr is kept
+            self.assertIn("mutate: baseline red (exit 1): CMD [cd web && node --test sum.test.js]", fh.read())
+
+    def test_a_box_without_node_says_so_and_the_first_job_still_passes(self):
+        only = os.path.join(self.tmp.name, "bin")      # every program this machine has but node
+        os.makedirs(only)
+        for d in reversed(os.environ["PATH"].split(os.pathsep)):
+            for name in (os.listdir(d) if os.path.isdir(d) else ()):
+                if name not in ("node", "nodejs") and not os.path.lexists(os.path.join(only, name)):
+                    os.symlink(os.path.join(d, name), os.path.join(only, name))
+        r = self.run_box("worker-smoke", PATH=only)
+        self.assertEqual((r.returncode, r.stdout.decode().splitlines()[-1]), (0, "node-smoke: fail: node not found"), r.stderr)
+        self.assertIn(b"1/1 CAUGHT", r.stdout)
+        self.assertEqual(os.listdir(self.jobs), ["other"])
+
+    def test_when_the_first_job_does_not_pass_the_node_job_is_not_run(self):
+        m = load()
+        m.run_mutate = lambda *a, **k: 1
+        m.node_smoke = lambda *a: self.fail("the Node job ran")
+        out = io.TextIOWrapper(io.BytesIO())
+        os.environ["MUTBOX_STATE"], before = self.state, os.environ.get("MUTBOX_STATE")
+        self.addCleanup(lambda: os.environ.pop("MUTBOX_STATE") if before is None else os.environ.update(MUTBOX_STATE=before))
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(m.worker([], smoke=True), 1)
+        out.flush()
+        self.assertNotIn(b"node-smoke", out.buffer.getvalue())
 
     def test_a_stream_sent_with_it_is_not_read_and_its_command_never_runs(self):
         hostile = self.stream(f"touch {self.marker}; false")
@@ -264,6 +332,98 @@ class SwappedJobFolder(BoxBase):
         self.assertTrue(m.still_that_folder(job, made))
         m.end_job_processes(made[0])
         self.assertEqual(own.wait(10), -9)      # its own leftover is ended
+
+
+class SlowLiveness(HealthBase):
+    """The liveness time limit against the fake box of test_mutbox_health: these wait it out and end the box."""
+
+    def test_a_box_that_answers_nothing_within_the_limit(self):
+        host, rc = self.one("--timeout", "5", smoke="hang")
+        live = host["liveness"]
+        self.assertEqual((rc, live["ok"], live["status"]), (1, False, "no-answer"))
+        self.assertIn("no verdict within 5 s", live["detail"])      # the smoke job's limit, not the report's
+        self.assertTrue(host["disk"]["ok"])
+
+    def test_a_smoke_job_given_up_on_is_asked_to_stop_so_a_local_worker_can_clean_up(self):
+        entry = self.box(smoke="hang")
+        r = self.health("--json", "--timeout", "5", hosts=[entry])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(os.path.exists(entry.split()[2] + ".log.term"))      # SIGTERM first, not SIGKILL
+
+
+class SlowNode(HealthBase):
+    """The two smoke jobs' time limits, against the same fake box."""
+
+    def test_a_first_job_past_the_limit_is_no_answer_and_the_node_job_was_not_run(self):
+        host, rc = self.one("--timeout", "5", smoke="hang")
+        self.assertEqual((rc, host["disk"]["status"], host["liveness"]["status"], host["node"]["status"]),
+                         (1, "ok", "no-answer", "not-run"))
+        self.assertEqual(host["node"]["detail"], "not run: the box did not answer")
+
+    def test_the_node_jobs_limit_is_not_a_second_whole_wait(self):
+        host, rc = self.one("--timeout", "6", node_takes=7.5)      # over 6 s after the verdict, under 2 whole waits
+        self.assertEqual((rc, host["liveness"]["status"], host["node"]["status"]), (1, "ok", "no-answer"), host)
+
+    def test_the_node_job_has_a_limit_of_its_own_counted_from_the_first_verdict(self):
+        host, rc = self.one("--timeout", "8", first_takes=4, node_takes=5)      # 9 s of jobs, each inside 8
+        self.assertEqual((rc, host["liveness"]["status"], host["node"]["status"]), (0, "ok", "ok"), host)
+
+    def test_liveness_times_the_first_job_not_the_node_job(self):
+        t0 = time.monotonic()
+        host, rc = self.one("--timeout", "30", node_takes=6)
+        took = time.monotonic() - t0
+        self.assertEqual(rc, 0, host)
+        # the Node job's 6 s are not in the figure, however slowly the box started (0.1: the figure is rounded)
+        self.assertGreaterEqual(took - host["liveness"]["seconds"], 5.9)
+        self.assertEqual(host["liveness"]["detail"], f"smoke mutant CAUGHT in {host['liveness']['seconds']:.1f} s")
+
+    def test_a_wrong_verdict_from_a_box_that_does_not_end_gets_no_second_wait(self):
+        entry, m = self.box(smoke="survived-hang", first_takes=3), load()
+        t0 = time.monotonic()
+        live, node = m.smoke(entry.split(), 8)      # the smoke call alone, so the report's time is not in `took`
+        took = time.monotonic() - t0
+        self.assertEqual((live["status"], node["status"]), ("wrong-verdict", "not-run"))
+        self.assertLess(live["seconds"], 7)      # the first job's time, not the whole wait
+        # One wait of 8 s ends at most 5 s after a verdict that took 3 or more: the later the box, the sooner after it.
+        # Were a SURVIVED box given the second wait too, that would end a whole 8 s after the verdict, however late the box.
+        self.assertLess(took - live["seconds"], 6.5)
+
+    def test_a_transport_asked_without_the_second_wait_is_late_whatever_it_wrote(self):
+        m = load()
+        with self.assertRaises(m.Late):      # the health report's call: nothing watches it, so no second wait
+            m.ask([sys.executable, "-c", "import time; print('1/1 CAUGHT x', flush=True); time.sleep(30)"], 5, 4096)
+
+
+class SlowAsking(unittest.TestCase):
+    """`ask` with real child processes: the ones it waits out and kills, and one that holds its pipes."""
+
+    def test_ask_closes_both_pipes_however_it_ends(self):
+        m, started = load(), []
+        popen = m.subprocess.Popen
+
+        def keep(*a, **k):
+            started.append(popen(*a, **k))
+            return started[-1]
+        m.subprocess = type("S", (), {**vars(subprocess), "Popen": staticmethod(keep)})
+        m.ask([sys.executable, "-c", "print('x')"], 30, 4096)
+        with self.assertRaises(m.Late):
+            m.ask([sys.executable, "-c", "import time; time.sleep(30)"], 1, 4096)
+        with self.assertRaises(m.Flood):
+            m.ask([sys.executable, "-c", "print('x' * 100000)"], 30, 16)
+        self.assertEqual([(p.stdout.closed, p.stderr.closed) for p in started], [(True, True)] * 3)
+
+    def test_ask_leaves_a_pipe_open_that_another_process_still_holds_and_returns(self):
+        m = load()
+        real = m.threading.Thread
+
+        class Impatient(real):
+            def join(self, timeout=None):
+                super().join(0.2)
+        m.threading = type("T", (), {"Thread": Impatient})
+        child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])"
+        t0 = time.monotonic()
+        self.assertEqual(m.ask([sys.executable, "-c", child], 30, 4096)[0], 0)
+        self.assertLess(time.monotonic() - t0, 6)      # it did not wait for the process holding the pipes
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ mutbox/install-worker.sh, which sets up the worker user, /opt/mutbox, the state 
 refuses a uid another service's processes run under, and can restrict where the worker connects (EGRESS).
 Dry runs only: the real install needs root on the box, and a person runs it (docs/remote-workers.md)."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,7 +65,7 @@ class ForcedCommand(unittest.TestCase):
             self.assertFalse(os.path.exists(self.log), original)
 
     def test_the_health_requests_are_two_fixed_words_with_nothing_after_them(self):
-        for word in ("worker-health", "worker-smoke"):
+        for word in ("worker-commit", "worker-health", "worker-smoke"):
             r = self.forced(word)
             self.assertEqual(r.returncode, 7, r.stderr)
             self.assertEqual(self.argv(), [word])
@@ -86,10 +87,103 @@ class ForcedCommand(unittest.TestCase):
             self.assertFalse(os.path.exists(self.log), ascii(original))
 
 
+class WorkerCommit(unittest.TestCase):
+    """`mutbox worker-commit`: the commit install-worker.sh wrote beside it, or nothing."""
+
+    def answer(self, recorded):
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(os.path.join(ROOT, "bin", "mutbox"), os.path.join(d, "mutbox"))
+            if recorded is not None:
+                with open(os.path.join(d, "commit"), "w") as fh:
+                    fh.write(recorded)
+            r = subprocess.run([sys.executable, "-I", os.path.join(d, "mutbox"), "worker-commit"], capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+    def test_it_prints_the_recorded_commit(self):
+        self.assertEqual(self.answer("a" * 40 + "\n"), "a" * 40 + "\n")
+
+    def test_no_record_or_one_that_is_no_commit_prints_nothing(self):
+        for recorded in (None, "", "main\n", "a" * 41):
+            self.assertEqual(self.answer(recorded), "", recorded)
+
+
 class Installer(unittest.TestCase):
     def run_install(self, **env):
         e = {**os.environ, "DRY_RUN": "1", **env}
         return subprocess.run(["bash", INSTALL], capture_output=True, text=True, env=e, timeout=60)
+
+    def test_it_records_the_commit_it_installs_from(self):
+        head = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        r = self.run_install(BUGBAIT_COMMIT="")
+        self.assertIn(f"+ write /opt/mutbox/commit: {head}\n", r.stdout)
+        r = self.run_install(BUGBAIT_COMMIT="b" * 40)
+        self.assertIn(f"+ write /opt/mutbox/commit: {'b' * 40}\n", r.stdout)
+
+    def test_a_copy_with_no_commit_to_record_removes_an_older_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            for sub in ("bin", "bugbait", "mutbox"):
+                shutil.copytree(os.path.join(ROOT, sub), os.path.join(d, sub), ignore=shutil.ignore_patterns("__pycache__"))
+            r = subprocess.run(["bash", os.path.join(d, "mutbox", "install-worker.sh")], capture_output=True, text=True,
+                               env={**os.environ, "DRY_RUN": "1", "BUGBAIT_COMMIT": ""}, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("+ rm -f /opt/mutbox/commit\n", r.stdout)
+        self.assertNotIn("+ write /opt/mutbox/commit", r.stdout)
+
+    def dry_run_from_a_copy(self, prepare):
+        """A dry run from a copy of the files inside another git repo, after PREPARE(copy): git run there finds that repo."""
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
+                            "--allow-empty", "-m", "around"], check=True)
+            copy = os.path.join(d, "copy")
+            for sub in ("bin", "bugbait", "mutbox"):
+                shutil.copytree(os.path.join(ROOT, sub), os.path.join(copy, sub), ignore=shutil.ignore_patterns("__pycache__"))
+            prepare(copy)
+            r = subprocess.run(["bash", os.path.join(copy, "mutbox", "install-worker.sh")], capture_output=True, text=True,
+                               env={**os.environ, "DRY_RUN": "1", "BUGBAIT_COMMIT": ""}, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("+ rm -f /opt/mutbox/commit\n", r.stdout)
+        self.assertNotIn("+ write /opt/mutbox/commit", r.stdout)
+        return r.stdout
+
+    def test_a_copy_inside_another_repo_does_not_record_that_repos_commit(self):
+        self.assertIn("(not a checkout)", self.dry_run_from_a_copy(lambda copy: None))
+
+    def test_a_checkout_git_will_not_read_is_said_so(self):
+        def broken(copy):
+            with open(os.path.join(copy, ".git"), "w") as fh:
+                fh.write("gitdir: /nonexistent\n")
+        out = self.dry_run_from_a_copy(broken)
+        self.assertIn("git could not read HEAD", out)
+        self.assertNotIn("not a checkout", out)
+
+    def test_a_checkout_with_no_commit_yet_records_nothing(self):
+        out = self.dry_run_from_a_copy(lambda copy: subprocess.run(["git", "init", "-q", copy], check=True))
+        self.assertIn("git could not read HEAD", out)
+
+    def test_the_record_is_written_readable_by_the_worker(self):
+        """The real run needs root, so its function is run by itself on a folder of the test's."""
+        with open(INSTALL) as fh:
+            found = re.search(r"^record_commit\(\) \{\n.*?^\}\n", fh.read(), re.M | re.S)
+        self.assertIsNotNone(found)
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["bash", "-euc", f'umask 077; DRY=0; OPT="$1"; HERE=/x; COMMIT="$2"\n{found[0]}record_commit', "-",
+                                d, "c" * 40], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            path = os.path.join(d, "commit")
+            with open(path) as fh:
+                self.assertEqual(fh.read(), "c" * 40 + "\n")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        with open(INSTALL) as fh:
+            self.assertRegex(fh.read(), r"(?m)^record_commit$")
+
+    def test_a_commit_that_is_not_one_is_refused_before_anything_changes(self):
+        r = self.run_install(BUGBAIT_COMMIT="main")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BUGBAIT_COMMIT", r.stderr)
+        self.assertNotIn("+ ", r.stdout)
 
     def test_it_parses(self):
         self.assertEqual(subprocess.run(["bash", "-n", INSTALL], capture_output=True).returncode, 0)
@@ -188,7 +282,7 @@ class Installer(unittest.TestCase):
 
     def sshd_check(self, sshd_output_line):
         """Run the installer's own `sshd -T` check, lifted from the script, against a stub sshd that prints
-        sshd_output_line and then more than a pipe holds (#51: under pipefail, `grep -q` made that exit 141)."""
+        sshd_output_line and then more than a pipe holds (under pipefail, `grep -q` made that exit 141)."""
         with open(INSTALL) as fh:
             lines = fh.read().splitlines()
         start = next(i for i, line in enumerate(lines) if line.lstrip().startswith("sshd -T -C"))

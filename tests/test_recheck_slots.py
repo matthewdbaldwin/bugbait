@@ -218,6 +218,18 @@ class RemoteSlots(Base):
         self.assertEqual(self.judged_on_a_box(), [1, 3], r.stderr)
         self.assertNotIn("re-check slot", r.stderr)
 
+    def test_a_nested_node_modules_reaches_the_box_from_a_tree_with_no_top_one(self):
+        """A slot's tree is a copy with nothing git ignores in it: mutbox is told where the nested ones are."""
+        self.write(".gitignore", "node_modules/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        self.write("web/node_modules/dep/index.js", "x\n")
+        need = "test -f web/node_modules/dep/index.js"
+        r = self.mutate(self.entries(e1=need, e3=need), self.box())
+        self.assertEqual(self.judged_on_a_box(), [1, 3], r.stderr)
+        self.assertRegex(r.stdout, r"SURVIVED \[e1\]")
+        self.assertRegex(r.stdout, r"SURVIVED \[e3\]")
+
     def test_the_box_gets_the_alone_limit_in_whole_seconds_and_no_shards(self):
         args = os.path.join(self.tmp.name, "args")
         script = os.path.join(self.tmp.name, "t.sh")

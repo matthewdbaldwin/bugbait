@@ -1,6 +1,8 @@
 """Tests for `mutbox health` (the caller's side: one report per worker box, an exit code a scheduled job can read) and
 `mutbox worker-health` (the box's side: a read-only report of its disk and of processes left behind by ended jobs).
 The boxes are fake transport programs and the process table is a fake /proc folder: no ssh, no real disk filled."""
+import contextlib
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -9,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 os.environ["MUTBOX_ALLOW_OTHER_HOME"] = "1"      # under a temporary HOME mutbox would contact none of these tests' fake boxes
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # git_scrub, beside this file
@@ -18,6 +21,9 @@ git_scrub.scrub()  # an inherited GIT_DIR would send this module's git into that
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MUTBOX = os.path.join(ROOT, "bin", "mutbox")
 GB = 1024 ** 3
+# Every fake box answers this many seconds late: MUTBOX_TEST_LATE_S=1.5 stands for a loaded runner, and the tests with a
+# time limit must pass there too.
+LATE_S = float(os.environ.get("MUTBOX_TEST_LATE_S") or 0)
 
 # A stand-in for a box: `python3 box.py CONF.json worker-health` prints the report CONF holds, and
 # `python3 box.py CONF.json worker-smoke` answers the smoke job the way CONF["smoke"] says.
@@ -35,6 +41,11 @@ def flood():      # write without end, keeping count of what the reader took, un
 
 with open(conf["log"], "a") as fh:      # what the box was asked, and how many bytes came with it
     fh.write(" ".join(sys.argv[2:]) + (" stdin=%d" % len(sys.stdin.buffer.read()) if conf.get("count_stdin") else "") + "\n")
+smoke = conf.get("smoke", "caught")
+if sys.argv[2] == "worker-smoke" and smoke == "hang":      # before the lateness: a SIGTERM during it is still recorded
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: (open(conf["log"] + ".term", "w").close(), sys.exit(143)))
+time.sleep(conf["late"])
 if sys.argv[2] == "worker-health":
     if conf.get("report_hang"):
         time.sleep(60)
@@ -43,15 +54,12 @@ if sys.argv[2] == "worker-health":
     sys.stderr.write(conf.get("report_err", ""))
     sys.stdout.write(conf["report"] if isinstance(conf["report"], str) else json.dumps(conf["report"]))
     sys.exit(conf.get("report_rc", 0))
-smoke = conf.get("smoke", "caught")
 if smoke == "unreachable":
     sys.exit(255)
 if smoke == "busy":
     sys.stderr.write("mutbox: busy: a job is already running on this box\n")
     sys.exit(75)
 if smoke == "hang":
-    import signal
-    signal.signal(signal.SIGTERM, lambda *_: (open(conf["log"] + ".term", "w").close(), sys.exit(143)))
     time.sleep(60)
 if smoke == "flood":
     flood()
@@ -59,10 +67,19 @@ if smoke == "error":
     sys.stderr.write("mutbox: refused: only 0.1 GB could be free on this box\n")
     sys.exit(2)
 sys.stdout.write("mutbox: job started\n")
-if smoke == "survived":
+sys.stdout.flush()
+time.sleep(conf.get("first_takes", 0))
+if smoke in ("survived", "survived-hang"):
     sys.stdout.write("1/1 SURVIVED smoke.py: 'a + b' -> 'a - b'\n0 caught, 1 survived, 0 not run\n")
+    sys.stdout.flush()
+    time.sleep(60 if smoke == "survived-hang" else 0)
     sys.exit(1)
 sys.stdout.write("1/1 CAUGHT smoke.py: 'a + b' -> 'a - b'\n1 caught, 0 survived, 0 not run\n")
+sys.stdout.flush()
+time.sleep(conf.get("node_takes", 0))      # the Node job, after the first job's verdict is out
+sys.stdout.write(conf.get("node", "node-smoke: ok\n"))      # "" is a worker from before the Node smoke job
+sys.stdout.flush()
+time.sleep(conf.get("then_hangs", 0))      # a box that answered and then did not end
 '''
 
 
@@ -93,7 +110,7 @@ class HealthBase(unittest.TestCase):
         self.n += 1
         path = os.path.join(self.tmp.name, f"box{self.n}.json")
         with open(path, "w") as fh:
-            json.dump({"report": report() if rep is None else rep, "log": path + ".log", **conf}, fh)
+            json.dump({"report": report() if rep is None else rep, "log": path + ".log", "late": LATE_S, **conf}, fh)
         return f"{sys.executable} {self.script} {path} worker"
 
     def log(self, entry):
@@ -191,18 +208,6 @@ class Liveness(HealthBase):
         self.assertEqual((rc, host["ok"], live["ok"], live["status"]), (1, False, False, "no-answer"))
         self.assertTrue(host["disk"]["ok"] and host["stale"]["ok"])
 
-    def test_a_box_that_answers_nothing_within_the_limit(self):
-        host, rc = self.one("--timeout", "1", smoke="hang")
-        live = host["liveness"]
-        self.assertEqual((rc, live["ok"], live["status"]), (1, False, "no-answer"))
-        self.assertIn("within 1 s", live["detail"])
-
-    def test_a_smoke_job_given_up_on_is_asked_to_stop_so_a_local_worker_can_clean_up(self):
-        entry = self.box(smoke="hang")
-        r = self.health("--json", "--timeout", "1", hosts=[entry])
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertTrue(os.path.exists(entry.split()[2] + ".log.term"))      # SIGTERM first, not SIGKILL
-
     def test_a_box_that_answers_with_an_error(self):
         host, rc = self.one(smoke="error")
         live = host["liveness"]
@@ -240,6 +245,210 @@ class Liveness(HealthBase):
             r = self.health(hosts=[self.box(smoke=smoke)])
             self.assertEqual(r.returncode, 1, smoke)
             self.assertRegex(r.stdout, r"liveness +FAIL +.*" + words)
+
+
+class Node(HealthBase):
+    """The fourth check: the box's Node smoke job, read from one line of the same `worker-smoke` answer."""
+
+    def test_a_caught_node_mutant_is_ok_and_no_third_request_is_sent(self):
+        entry = self.box()
+        r = self.health("--json", hosts=[entry])
+        node = json.loads(r.stdout)["hosts"][0]["node"]
+        self.assertEqual((r.returncode, node), (0, {"ok": True, "status": "ok", "detail": "Node smoke mutant CAUGHT"}), r.stderr)
+        self.assertEqual(self.log(entry), ["worker-health", "worker-smoke"])
+
+    def test_a_worker_from_before_the_node_job_is_not_run_not_a_failure(self):
+        host, rc = self.one(node="")
+        self.assertEqual((rc, host["ok"], host["node"]["ok"], host["node"]["status"]), (2, False, False, "not-run"))
+        self.assertIn("the worker has no Node smoke job", host["node"]["detail"])
+        self.assertTrue(host["liveness"]["ok"])
+
+    def test_a_box_without_node_fails(self):
+        host, rc = self.one(node="node-smoke: fail: node not found\n")
+        self.assertEqual((rc, host["ok"], host["node"]), (1, False, {"ok": False, "status": "fail", "detail": "node not found"}))
+        self.assertTrue(host["liveness"]["ok"])
+        r = self.health(hosts=[self.box(node="node-smoke: fail: node not found\n")])
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"worker: FAIL\n")
+        self.assertRegex(r.stdout, r"\n  node +FAIL +node not found\n")
+
+    def test_a_failure_with_no_reason_still_fails(self):
+        host, rc = self.one(node="node-smoke: fail\n")
+        self.assertEqual((rc, host["node"]["status"], host["node"]["detail"]), (1, "fail", "failed"))
+
+    def test_the_wrong_node_verdict_fails_and_is_named(self):
+        host, rc = self.one(node="node-smoke: wrong-verdict: SURVIVED\n")
+        self.assertEqual((rc, host["node"]["status"]), (1, "wrong-verdict"))
+        self.assertIn("wrong verdict: SURVIVED", host["node"]["detail"])
+
+    def test_a_node_answer_this_mutbox_cannot_read_is_could_not_check(self):
+        for line in ("node-smoke: maybe\n", "node-smoke: \n", "node-smoke: okay: fine\n"):
+            host, rc = self.one(node=line)
+            self.assertEqual((rc, host["node"]["status"]), (2, "not-run"), line)
+            self.assertIn("could not check", host["node"]["detail"])
+
+    def test_the_line_must_start_a_line(self):
+        host, rc = self.one(node="x node-smoke: ok\n")
+        self.assertEqual((rc, host["node"]["status"]), (2, "not-run"))
+
+    def test_the_boxs_words_are_shown_without_control_characters(self):
+        host, _ = self.one(node="node-smoke: fail: exit 2: \x1b[31mred\x07\n")
+        self.assertEqual(host["node"]["detail"], "exit 2: ?[31mred?")
+
+    def test_a_busy_box_ran_neither_smoke_job(self):
+        host, rc = self.one(smoke="busy")
+        self.assertEqual((rc, host["node"]["ok"], host["node"]["status"]), (75, False, "busy"))
+
+    def test_a_node_job_past_its_limit_is_no_answer_and_liveness_keeps_its_pass(self):
+        host, rc = self.one("--timeout", "5", node_takes=60)
+        self.assertEqual((rc, host["ok"], host["liveness"]["status"], host["liveness"]["verdict"]), (1, False, "ok", "CAUGHT"))
+        self.assertEqual(host["node"], {"ok": False, "status": "no-answer",
+                                        "detail": "did not answer: no Node verdict within 5 s of the first job's"})
+
+    def test_a_wrong_verdict_from_a_box_that_then_does_not_end_is_still_the_wrong_verdict(self):
+        host, rc = self.one("--timeout", "5", smoke="survived-hang")
+        self.assertEqual((rc, host["liveness"]["status"], host["liveness"]["verdict"], host["node"]["status"]),
+                         (1, "wrong-verdict", "SURVIVED", "not-run"))
+
+    def test_a_box_that_gave_both_answers_and_then_did_not_end_is_not_healthy(self):
+        for node, want in (("node-smoke: fail: node not found\n", "node not found; the box then did not end within 5 s"),
+                           ("node-smoke: ok\n", "Node smoke mutant CAUGHT; the box then did not end within 5 s")):
+            host, rc = self.one("--timeout", "5", node=node, then_hangs=60)
+            self.assertEqual((host["liveness"]["status"], host["node"]["ok"], host["node"]["status"], host["node"]["detail"]),
+                             ("ok", False, "fail", want), node)
+            self.assertEqual((rc, host["ok"]), (1, False), node)
+
+    def test_an_answer_the_client_cannot_read_stays_could_not_check_when_the_box_does_not_end(self):
+        host, rc = self.one("--timeout", "5", node="node-smoke: later-word\n", then_hangs=60)
+        self.assertEqual((rc, host["node"]["status"]), (2, "not-run"))
+        self.assertIn("the box then did not end within 5 s", host["node"]["detail"])
+
+    def test_a_wrong_node_verdict_from_a_box_that_does_not_end_keeps_its_name(self):
+        host, rc = self.one("--timeout", "5", node="node-smoke: wrong-verdict: SURVIVED\n", then_hangs=60)
+        self.assertEqual((rc, host["node"]["status"]), (1, "wrong-verdict"))
+        self.assertEqual(host["node"]["detail"], "wrong verdict: SURVIVED where the Node smoke mutant must be CAUGHT; "
+                                                 "the box then did not end within 5 s")
+
+    def test_a_verdict_line_cut_off_before_its_end_is_no_verdict(self):
+        self.assertIsNone(load().mutant_verdict(b"mutbox: job started\n1/1 CAUG"))
+        self.assertEqual(load().mutant_verdict(b"1/1 CAUGHT smoke.py\n"), "CAUGHT")
+        self.assertIsNone(load().node_line(b"1/1 CAUGHT smoke.py\nnode-smoke: o"))
+        self.assertEqual(load().node_line(b"node-smoke: ok\n"), b"ok")
+
+    def test_an_answer_that_was_cut_off_says_so_for_both_checks(self):
+        host, rc = self.one("--timeout", "30", smoke="flood")
+        self.assertEqual((rc, host["node"]["status"], host["node"]["detail"]), (2, "not-run", host["liveness"]["detail"]))
+        self.assertIn("was cut off", host["node"]["detail"])
+
+    def test_when_the_first_smoke_job_did_not_pass_the_node_job_is_not_run(self):
+        for smoke, words in (("survived", "the liveness check did not pass"), ("error", "the liveness check did not pass"),
+                             ("unreachable", "the box did not answer")):
+            host, rc = self.one("--timeout", "30", smoke=smoke, node="node-smoke: ok\n")
+            self.assertEqual((host["node"]["ok"], host["node"]["status"], host["node"]["detail"]), (False, "not-run", "not run: " + words), smoke)
+            self.assertEqual(rc, 1, smoke)
+
+    def test_a_box_that_cannot_be_reached_for_its_report_gets_no_smoke_job_and_no_node_check(self):
+        entry = self.box(report_rc=255)
+        r = self.health("--json", hosts=[entry])
+        host = json.loads(r.stdout)["hosts"][0]
+        self.assertEqual((r.returncode, host["node"]["status"], host["node"]["detail"]), (1, "not-run", "not run: the box did not answer"))
+        self.assertEqual(self.log(entry), ["worker-health"])
+
+    def test_a_transport_that_cannot_be_asked_has_no_node_check(self):
+        r = self.health("--json", env={"MUTBOX_TRANSPORT": f"{sys.executable} {self.script} x serve"})
+        host = json.loads(r.stdout)["hosts"][0]
+        self.assertEqual((r.returncode, host["node"]["status"]), (2, "not-run"))
+        self.assertIn("does not end in `worker`", host["node"]["detail"])
+
+
+class NodeSmokeOnTheBox(unittest.TestCase):
+    """node_smoke, the box's side, with the mutate run replaced: what it says for each way the job can end."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.job = os.path.join(self.tmp.name, "job")
+        os.makedirs(self.job)
+        self.m = load()
+        self.env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+        self.bin = os.path.join(self.tmp.name, "bin")      # a PATH that has a node, whatever this machine has
+        os.makedirs(self.bin)
+        os.symlink(sys.executable, os.path.join(self.bin, "node"))
+        self.env["PATH"] = self.bin + os.pathsep + self.env.get("PATH", "")
+        self.ran = []
+
+    def ends(self, rc, text):
+        def run_mutate(tree, env, spec, flags, limit, cmd, lock, out=None):
+            self.ran.append((tree, spec, flags, limit, cmd))
+            self.held = (env, lock)
+            if text is None:
+                raise OSError(errno.ENOEXEC, "Exec format error")
+            out.write(text)
+            return rc
+        self.m.run_mutate = run_mutate
+        return self.m.node_smoke(self.job, self.env, 120.0, 7)
+
+    def test_caught_is_ok_and_the_fixture_is_a_package_folder_with_its_dependency_outside_git(self):
+        self.assertEqual(self.ends(0, b"1/1 CAUGHT web/sum.js: 'a + b' -> 'a - b' (exit 1)\n1 caught, 0 survived, 0 not run\n"), "ok")
+        (tree, spec, flags, limit, cmd), = self.ran
+        self.assertEqual((tree, flags, limit, cmd), (os.path.join(self.job, "node-tree"), {}, 120.0, None))
+        with open(spec) as fh:
+            batch = json.load(fh)
+        self.assertEqual(batch, [{"file": "web/sum.js", "old": "a + b", "new": "a - b", "cmd": "cd web && node --test sum.test.js"}])
+        with open(os.path.join(tree, "web", "sum.js")) as fh:
+            self.assertEqual(fh.read().count("a + b"), 1)
+        held = subprocess.run(["git", "ls-files"], cwd=tree, capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(sorted(held), ["web/sum.js", "web/sum.test.js"])
+        self.assertTrue(os.path.isfile(os.path.join(tree, "web", "node_modules", "dep", "index.js")))
+
+    def test_the_job_runs_in_the_jobs_environment_holding_the_boxs_lock(self):
+        self.ends(0, b"1/1 CAUGHT web/sum.js\n")
+        self.assertEqual((self.held[0] is self.env, self.held[1]), (True, 7))
+
+    def test_a_mutate_that_cannot_be_run_is_said_so_not_a_fixture_fault(self):
+        self.assertEqual(self.ends(0, None), "fail: mutate could not be run: Exec format error")
+
+    def test_a_job_a_signal_stopped_has_no_answer(self):
+        self.assertIsNone(self.ends(130, b"1/1 CAUGHT web/sum.js\n"))
+
+    def test_the_end_of_a_long_output_is_what_is_read(self):
+        noise = b"x" * 99 + b"\n"
+        self.assertEqual(self.ends(0, noise * 2000 + b"1/1 CAUGHT web/sum.js\n"), "ok")
+
+    def test_the_last_line_of_a_long_output_is_mutates_last(self):
+        noise = b"x" * 99 + b"\n"
+        self.assertEqual(self.ends(2, b"1/1 CAUGHT web/sum.js\n" + noise * 2000 + b"mutate: baseline red (exit 1)\n"),
+                         "fail: exit 2: mutate: baseline red (exit 1)")
+
+    def test_caught_with_a_failing_exit_is_not_ok(self):
+        self.assertEqual(self.ends(3, b"1/1 CAUGHT web/sum.js\nmutate: a file was not restored\n"),
+                         "fail: exit 3: mutate: a file was not restored")
+
+    def test_another_verdict_is_named(self):
+        self.assertEqual(self.ends(1, b"1/1 SURVIVED web/sum.js: 'a + b' -> 'a - b'\n"), "wrong-verdict: SURVIVED")
+
+    def test_a_mutant_that_was_not_run_is_a_wrong_verdict_too(self):
+        self.assertEqual(self.ends(2, b"1/1 NOT-RUN web/sum.js\n"), "wrong-verdict: NOT-RUN")
+
+    def test_a_red_baseline_fails_with_mutates_last_line(self):
+        self.assertEqual(self.ends(2, b"Error: Cannot find module 'dep'\nmutate: baseline red (exit 1)\n\n"),
+                         "fail: exit 2: mutate: baseline red (exit 1)")
+
+    def test_no_node_on_the_jobs_path_fails_before_anything_is_built(self):
+        self.env["PATH"] = os.path.join(self.tmp.name, "empty")
+        self.assertEqual(self.ends(0, b"1/1 CAUGHT\n"), "fail: node not found")
+        self.assertEqual((self.ran, os.listdir(self.job)), ([], []))
+
+    def test_a_fixture_that_cannot_be_written_is_said_so_not_a_verdict(self):
+        with open(os.path.join(self.job, "node-tree"), "w") as fh:
+            fh.write("in the way")
+        self.assertEqual(self.ends(0, b"1/1 CAUGHT\n"), "fail: fixture not built")
+        self.assertEqual(self.ran, [])
+
+    def test_a_repository_that_cannot_be_made_is_fixture_not_built(self):
+        self.m.throwaway_repo = lambda tree, env: "git init failed on the box: no"
+        self.assertEqual(self.ends(0, b"1/1 CAUGHT\n"), "fail: fixture not built")
+        self.assertEqual(self.ran, [])
 
 
 class Hosts(HealthBase):
@@ -371,19 +580,133 @@ class LinksInTheJobsFolder(unittest.TestCase):
         self.check()
 
 
+class Endings(unittest.TestCase):
+    """Every way the report call and the smoke call can end: what each check says and what `health` exits with. `ask` is
+    replaced, so no process runs and no time passes."""
+
+    def run_health(self, report_end, smoke_end, transport=("ssh", "box", "worker")):
+        m, asked = load(), []
+
+        def ask(argv, limit, cap, watch=None):
+            asked.append(argv[-1])
+            end = report_end if argv[-1] == "worker-health" else smoke_end
+            if isinstance(end, str):
+                raise {"cannot-start": OSError(errno.ENOENT, "no such program"), "late": m.Late(), "flood": m.Flood(),
+                       "bug": RuntimeError()}[end]
+            if end[0] == "late":
+                raise m.Late(end[1])
+            return end
+        m.ask, m.transports, m.other_home = ask, lambda: [list(transport)], lambda: None
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = m.health(["--json"])
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["exit"], rc)
+        host = doc["hosts"][0]
+        return (host["disk"]["status"], host["stale"]["status"], host["liveness"]["status"], host["node"]["status"], rc), asked
+
+    def test_every_way_the_two_calls_end(self):
+        def said(out=b"", rc=0, err=b""):
+            return rc, out, err
+
+        def rep(**change):
+            return said(json.dumps({**report(), **change}).encode())
+        job = b"mutbox: job started\n"
+        caught, survived = job + b"1/1 CAUGHT smoke.py\n", job + b"1/1 SURVIVED smoke.py\n"
+        node_ok, node_fail = caught + b"node-smoke: ok\n", caught + b"node-smoke: fail: node not found\n"
+        node_wrong, node_odd = caught + b"node-smoke: wrong-verdict: SURVIVED\n", caught + b"node-smoke: maybe\n"
+        good, passed = rep(), said(node_ok)
+
+        def of_report(disk, stale, rc):      # the smoke job passes: what the report call's ending does
+            return (disk, stale, "ok", "ok", rc)
+
+        def of_smoke(liveness, node, rc):      # the report is good: what the smoke call's ending does
+            return ("ok", "ok", liveness, node, rc)
+        unasked = ("no-answer", "no-answer", "no-answer", "not-run", 1)      # no report, so no smoke job
+        rows = [
+            ("report: ok", good, passed, of_report("ok", "ok", 0)),
+            ("smoke: exit 0 with no verdict", good, said(job), of_smoke("error", "not-run", 1)),
+            ("smoke: 75 after the job started", good, said(job, rc=75), of_smoke("error", "not-run", 1)),
+            ("report: over the cap", rep(disk=report(jobs=31)["disk"]), passed, of_report("fail", "ok", 1)),
+            ("report: a stale process", rep(stale={"count": 1, "oldest_s": 9}), passed, of_report("ok", "fail", 1)),
+            ("report: no process table", rep(stale=None), passed, of_report("ok", "not-run", 2)),
+            ("report: cannot start", "cannot-start", passed, unasked),
+            ("report: late", "late", passed, unasked),
+            ("report: ssh 255", said(rc=255), passed, unasked),
+            ("report: flood", "flood", passed, of_report("not-run", "not-run", 2)),
+            ("report: exit 3", said(rc=3), passed, of_report("error", "error", 1)),
+            ("report: signal", said(rc=-9), passed, of_report("error", "error", 1)),
+            ("report: unreadable", said(b"not json"), passed, of_report("not-run", "not-run", 2)),
+            ("smoke: passed", good, passed, of_smoke("ok", "ok", 0)),
+            ("smoke: node failed", good, said(node_fail), of_smoke("ok", "fail", 1)),
+            ("smoke: node wrong verdict", good, said(node_wrong), of_smoke("ok", "wrong-verdict", 1)),
+            ("smoke: node answer unread", good, said(node_odd), of_smoke("ok", "not-run", 2)),
+            ("smoke: no node line", good, said(caught), of_smoke("ok", "not-run", 2)),
+            ("smoke: cannot start", good, "cannot-start", of_smoke("no-answer", "not-run", 1)),
+            ("smoke: ssh 255", good, said(rc=255), of_smoke("no-answer", "not-run", 1)),
+            ("smoke: busy", good, said(rc=75), of_smoke("busy", "busy", 75)),
+            ("smoke: signal", good, said(job, rc=-9), of_smoke("error", "not-run", 1)),
+            ("smoke: exit 2", good, said(rc=2), of_smoke("error", "not-run", 1)),
+            ("smoke: 255 after the job started", good, said(job, rc=255), of_smoke("error", "not-run", 1)),
+            ("smoke: wrong verdict", good, said(survived, rc=1), of_smoke("wrong-verdict", "not-run", 1)),
+            ("smoke: caught with a failing exit", good, said(node_ok, rc=3), of_smoke("error", "not-run", 1)),
+            ("smoke: late, no verdict", good, ("late", job), of_smoke("no-answer", "not-run", 1)),
+            ("smoke: late after the first verdict", good, ("late", caught), of_smoke("ok", "no-answer", 1)),
+            ("smoke: late after a wrong verdict", good, ("late", survived), of_smoke("wrong-verdict", "not-run", 1)),
+            ("smoke: late after both passed", good, ("late", node_ok), of_smoke("ok", "fail", 1)),
+            ("smoke: late after node failed", good, ("late", node_fail), of_smoke("ok", "fail", 1)),
+            ("smoke: late after a wrong node verdict", good, ("late", node_wrong), of_smoke("ok", "wrong-verdict", 1)),
+            ("smoke: late after a node answer unread", good, ("late", node_odd), of_smoke("ok", "not-run", 2)),
+            ("smoke: flood", good, "flood", of_smoke("not-run", "not-run", 2)),
+            ("smoke: health's own fault", good, "bug", ("not-run", "not-run", "not-run", "not-run", 2)),
+        ]
+        for name, report_end, smoke_end, want in rows:
+            with self.subTest(name):
+                got, asked = self.run_health(report_end, smoke_end)
+                self.assertEqual(got, want)
+                self.assertEqual(asked, ["worker-health"] if want == unasked else ["worker-health", "worker-smoke"])
+
+    def test_a_transport_that_cannot_be_asked_ends_both_without_a_call(self):
+        got, asked = self.run_health("bug", "bug", transport=("ssh", "box", "serve"))
+        self.assertEqual((got, asked), (("not-run",) * 4 + (2,), []))
+
+
+class Asking(unittest.TestCase):
+    """`ask` itself, and the second wait `smoke` gives it."""
+
+    def test_a_verdict_that_lands_at_the_limit_still_gets_the_second_wait(self):
+        m = load()
+        wait = m.SmokeWait(8)
+        t0 = time.monotonic()
+        deadline = wait.until(b"1/1 CAUGHT smoke.py\n")      # the reader has not shown it to `saw` yet
+        self.assertGreaterEqual(deadline, t0 + 8)
+        self.assertGreaterEqual(wait.at, t0)
+
+    def test_the_second_wait_is_for_a_pass_only_and_counts_from_the_first_line(self):
+        m = load()
+        wait = m.SmokeWait(8)
+        self.assertIsNone(wait.until(b"mutbox: job started\n"))
+        self.assertIsNone(wait.at)
+        wait.saw(b"1/1 CAUGHT smoke.py\n")
+        first = wait.at
+        self.assertEqual(wait.until(b"1/1 CAUGHT smoke.py\nnode-smoke: ok\n"), first + 8)
+        self.assertIsNone(m.SmokeWait(8).until(b"1/1 SURVIVED smoke.py\n"))
+
+
 class Output(HealthBase):
-    def test_the_json_is_one_line_with_one_object_per_host_and_the_three_checks(self):
+    def test_the_json_is_one_line_with_one_object_per_host_and_the_four_checks(self):
         r = self.health("--json", hosts=[self.box(), self.box(rep=report(count=2, oldest=90))])
         self.assertEqual(r.stdout.count("\n"), 1)
         doc = json.loads(r.stdout)
         self.assertEqual(sorted(doc), ["exit", "hosts", "ok"])
         self.assertEqual((doc["ok"], doc["exit"], r.returncode), (False, 1, 1))
         for host in doc["hosts"]:
-            self.assertEqual(sorted(host), ["disk", "host", "liveness", "ok", "stale"])
+            self.assertEqual(sorted(host), ["disk", "host", "liveness", "node", "ok", "stale"])
+            self.assertEqual(sorted(host["node"]), ["detail", "ok", "status"])
             self.assertEqual(sorted(host["disk"]), ["cap_bytes", "detail", "free_bytes", "jobs_bytes", "min_free_bytes", "ok", "status"])
             self.assertEqual(sorted(host["stale"]), ["count", "detail", "ok", "oldest_s", "status"])
             self.assertEqual(sorted(host["liveness"]), ["detail", "ok", "seconds", "status", "verdict"])
-            self.assertEqual(host["ok"], all(host[c]["ok"] for c in ("disk", "stale", "liveness")))
+            self.assertEqual(host["ok"], all(host[c]["ok"] for c in ("disk", "stale", "liveness", "node")))
         self.assertEqual([h["ok"] for h in doc["hosts"]], [True, False])
 
     def test_the_human_lines_name_each_host_and_each_check(self):
@@ -391,10 +714,11 @@ class Output(HealthBase):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertRegex(lines[0], r"worker: ok$")
-        self.assertRegex(lines[1], r"^  disk +ok +12\.0 GB free \(at least 6\.0 GB\), job folders 3\.0 GB of a 30\.0 GB cap$")
+        self.assertRegex(lines[1], r"^  disk +ok +12\.0 GB free \(at least 6\.0 GB\), job folders and kept node_modules 3\.0 GB of a 30\.0 GB cap$")
         self.assertRegex(lines[2], r"^  stale +ok +none$")
         self.assertRegex(lines[3], r"^  liveness +ok +smoke mutant CAUGHT in \d+\.\d s$")
-        self.assertEqual(len(lines), 4)
+        self.assertRegex(lines[4], r"^  node +ok +Node smoke mutant CAUGHT$")
+        self.assertEqual(len(lines), 5)
 
     def test_ages_read_in_the_two_largest_units(self):
         m = load()

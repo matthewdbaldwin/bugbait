@@ -18,7 +18,17 @@ then puts the file back byte for byte, whatever happens (exit, Ctrl-C, a crash i
 
   mutate src/server.js "x.start();" "" -- npx jest tests/wiring.test.js
   mutate -a FILE OLD NEW -- CMD...   replace every occurrence
-  mutate --timeout 90 FILE OLD NEW -- CMD...   a CMD still running after 90 s is killed (with its children): CAUGHT
+  mutate --timeout 90 FILE OLD NEW -- CMD...   a CMD still running after 90 s is killed (with its process group): CAUGHT
+  Stopping mutate (SIGTERM, SIGINT, SIGHUP) restores the file, passes the signal to CMD and what it started (see the two
+  exceptions below), gives them
+  MUTATE_STOP_GRACE seconds (2, at most 30) to clean up, SIGKILLs what is left, and puts the original back again if the
+  command's cleanup wrote FILE (a changed copy is saved as ORIGINAL.*.rewritten beside the saved original, and stderr names
+  both; if it cannot be read or saved, FILE is left like that and the exit is 3) and exits 130. mutate is the reaper of
+  what CMD starts, and signals one process only when it is below mutate. Without --timeout
+  CMD stays in mutate's process group (it can read /dev/tty, and Ctrl-C reaches it from the terminal; mutate signals only what
+  outlasts the grace). With --timeout it has its own session: it cannot open /dev/tty, and mutate passes Ctrl-C on to it.
+  Not ended: with --timeout, a process CMD started in a session of its own (setsid, a daemon); without it, one started with
+  env -i or that overwrote its own environment area, when the signal reaches mutate alone.
   mutate --batch FILE.json -- CMD... many mutations, one baseline run of CMD first
   mutate --batch FILE.json             every entry carries its own "cmd"
   mutate --check FILE.json             runs nothing: is each entry's OLD in its FILE exactly once?
@@ -99,6 +109,9 @@ comment), a file the trace never saw, a line run outside any test (import time, 
 traced run failed or timed out (4 x --timeout; stderr says "the coverage run of CMD failed (...); its entries run the whole CMD").
 The same holds for a jest or vitest command (`[VAR=val...] [npx] jest|vitest [run] [FLAG...] TESTFILE...`, flags as in the README) and a
 JavaScript or TypeScript FILE: one coverage run per test file (coverage-final.json) maps each statement line to the test files that ran it.
+Such a command may first change folder, as `cd DIR && COMMAND` in an sh -c string (an entry's "cmd") or as mutate-job sends a batch given
+from a subfolder: it is narrowed as COMMAND run in DIR is, so DIR's own test names and paths are kept. COMMAND must be one of the shapes
+above and nothing more (no second `&&`, `;`, `||` or pipe), and DIR must have nothing the shell would expand.
 --no-coverage-map turns the selection off. --per-test makes it finer: the trace then records each test (a unittest test id, a pytest node id)
 and a mutation runs only the tests that ran its line, in the order the whole run ran them (more than 200 tests, or 20000 characters of
 them, run by the NAMEs or PATHs you gave instead, a class, module or package, not always the test file; a test `unittest` cannot load by
@@ -221,7 +234,7 @@ suite CMD runs counts as CAUGHT, even one from a file other than the one under g
 The other exit codes are as before: SURVIVED is 1, a usage error or red baseline is 2, and a file
 that could not be restored is 3. A baseline killed by --timeout is 9 (single, --batch, and --shards when every refusing worker was killed). Without the option every non-zero CMD is CAUGHT, as before.
 """
-import ast, atexit, contextlib, fcntl, hashlib, importlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import ast, atexit, contextlib, ctypes, fcntl, hashlib, importlib, json, math, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 TIMED_OUT = 124           # timeout(1)'s own answer for a command it had to kill
 BASELINE_TIMEOUT = 9      # exit: the unchanged baseline was killed by --timeout (infra: nothing was tested), not red
@@ -274,12 +287,11 @@ def _run(cmd):
     """Run CMD; a program that cannot even start counts as 127, like the shell's own answer.
     With a timeout, CMD runs in its own process group and a hang kills the whole group (npx -> jest -> workers)."""
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                                start_new_session=_timeout[0] is not None, env=_env())
+        proc = _start(cmd, own_group=_timeout[0] is not None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=_env())
     except OSError as e:
         return subprocess.CompletedProcess(cmd, 127, f"{cmd[0]}: {e.strerror}\n")
     try:
-        out, _ = proc.communicate(timeout=_timeout[0])
+        out, _ = _communicate(proc, _timeout[0])
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -289,6 +301,8 @@ def _run(cmd):
         res = subprocess.CompletedProcess(cmd, TIMED_OUT, (out or "") + f"\nmutate: killed after {_timeout[0]:g}s\n")
         res.killed = True
         return res
+    finally:
+        _end(proc)
     return subprocess.CompletedProcess(cmd, proc.returncode, out)
 
 def _tail(res):
@@ -331,11 +345,199 @@ def classify(res):
 
 _children = []   # the shard workers of a --shards run; a signal reaches them too
 _stopping = [False]
+_commands = []   # commands that are running, as _start made them
+_holding, _held = [False], [None]   # a process is being started; the stop that arrived meanwhile
 
-def _on_signal(*_):
-    """Stop: tell the workers, put the file back, exit 130. Only the first signal does it. A group Ctrl-C reaches a
+def _grace():
+    try:
+        seconds = float(os.environ.get("MUTATE_STOP_GRACE") or 2)
+    except ValueError:
+        return 2.0
+    return min(seconds, 30.0) if seconds >= 0 else 2.0     # not nan, and never so long that a stop hangs
+
+STOP_GRACE = _grace()    # seconds a stopped command has to clean up before SIGKILL; a mutate inside CMD gets half
+
+@contextlib.contextmanager
+def _stop_held():
+    """A stop signal that arrives in this block is acted on at its end, when what was started is listed for _on_signal."""
+    _holding[0] = True
+    try:
+        yield
+    finally:
+        _holding[0] = False
+        signum, _held[0] = _held[0], None
+        if signum:
+            _on_signal(signum)
+
+_was_reaper = [0]     # the flag as it was before the first of the running commands
+
+def _become_reaper():
+    """PR_SET_CHILD_SUBREAPER: a process whose parent ends comes to mutate, not to init, and so stays below it (_descends).
+    _leave_reaper puts the flag back: a caller that imported this file must not go on collecting orphans nobody waits for."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not _commands:
+        was = ctypes.c_int(0)
+        libc.prctl(37, ctypes.byref(was), 0, 0, 0)     # PR_GET_CHILD_SUBREAPER
+        _was_reaper[0] = was.value
+    libc.prctl(36, 1, 0, 0, 0)     # where it is refused, such a process is left alone by a stop
+
+def _leave_reaper():
+    if not _commands:
+        ctypes.CDLL(None, use_errno=True).prctl(36, _was_reaper[0], 0, 0, 0)
+
+_REAP_EVERY = 0.2    # seconds between looks for ended orphans while a command runs
+
+def _reap_orphans():
+    """Wait for what came to mutate as the reaper and has ended: left a zombie it still answers `kill -0`, and a command
+    that waits for its daemon to go would wait for ever. The commands and workers are waited for by their Popen."""
+    ours = {p.pid for p in (*_commands, *_children)}
+    for name in os.listdir("/proc"):
+        if name.isdigit() and int(name) not in ours and _stat(name) == (b"Z", os.getpid()):
+            with contextlib.suppress(OSError):
+                os.waitpid(int(name), os.WNOHANG)
+
+def _communicate(proc, limit):
+    """proc.communicate(timeout=LIMIT), reaping the orphans that end meanwhile."""
+    end = None if limit is None else time.monotonic() + limit
+    while True:
+        step = _REAP_EVERY if end is None else max(0.0, min(_REAP_EVERY, end - time.monotonic()))
+        try:
+            return proc.communicate(timeout=step)
+        except subprocess.TimeoutExpired:
+            _reap_orphans()
+            if end is not None and time.monotonic() >= end:
+                raise
+
+def _start(argv, own_group=True, env=None, **kwargs):
+    """Popen ARGV so that a stop can end what it starts. OWN_GROUP makes it the leader of a new session, and a stop then ends that
+    group only (not what starts a session of its own). Without, it stays in mutate's
+    group (it keeps the terminal, and a signal to the group reaches it) and what it starts is known by a variable it inherits.
+    So a stop in the second case also ends a daemon the command started, on purpose: left running it could write the tree
+    after mutate has put the file back, or hold the port or lock the next run needs.
+    Every caller calls _end(proc) when it is done with it."""
+    _become_reaper()
+    mark = "MUTATE_CMD_" + os.urandom(8).hex()
+    env = {**(os.environ if env is None else env), mark: "1", "MUTATE_STOP_GRACE": repr(STOP_GRACE / 2)}
+    env.pop("CDPATH", None)     # a CMD's `cd web` goes to web below where it runs, which the coverage map counts on
+    try:
+        with _stop_held():
+            proc = subprocess.Popen(argv, start_new_session=own_group, env=env, **kwargs)
+            proc.own_group, proc.mark = own_group, os.fsencode(mark + "=1")
+            _commands.append(proc)
+    finally:
+        _leave_reaper()     # does nothing once the command is listed: only when it could not start
+    return proc
+
+def _kill_group(proc, sig=signal.SIGKILL):
+    """Signal the group PROC leads, only while PROC has not been waited for: until then its pid, which is the group's id,
+    cannot be given to anything else. The kernel is asked too (WNOWAIT leaves PROC unwaited): a signal can land after the
+    wait and before returncode is set, and with SIGCHLD ignored there is nothing to wait for."""
+    if proc.returncode is None:
+        try:
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+
+def _belongs(proc, pid):
+    """Is PID a running process of PROC's command? With the mark check broken, a stop signals every process of this user:
+    change it only against the unit test, which limits what it can see."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            state, _, group = fh.read().rsplit(b")", 1)[1].split()[:3]
+        if state == b"Z":
+            return False
+        if proc.own_group:
+            return int(group) == proc.pid
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            return proc.mark in fh.read().split(b"\0")
+    except OSError:
+        return False
+
+def _stat(pid):
+    """(state, parent's pid) of PID, or (None, 0) when it has gone."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            state, parent = fh.read().rsplit(b")", 1)[1].split()[:2]
+        return state, int(parent)
+    except OSError:
+        return None, 0
+
+def _descends(pid):
+    """The second guard, apart from the mark: is PID below mutate? Orphans come to mutate (_reap_orphans), so what a command
+    started stays below it, and what is not below it is a stranger whatever the mark check says."""
+    me = os.getpid()
+    while pid > 1:
+        pid = _stat(pid)[1]
+        if pid == me:
+            return True
+    return False
+
+def _live(proc):
+    return [int(name) for name in os.listdir("/proc") if name.isdigit() and _belongs(proc, int(name))]
+
+def _signal_command(proc, sig):
+    if proc.own_group:
+        _kill_group(proc, sig)
+        return
+    for pid in _live(proc):     # one at a time: mutate's own group also holds mutate, and maybe whoever called it
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        try:
+            if not _descends(pid):      # its own line, so that no single broken line lets a stop signal strangers
+                continue
+            if _belongs(proc, pid):     # asked again with the pidfd held, so the signal cannot reach a reuse of the pid
+                signal.pidfd_send_signal(fd, sig)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+def _gone(proc):
+    """Wait up to STOP_GRACE for the command to end, without reaping it. What it writes meanwhile is read and dropped, or a
+    cleanup that prints more than the pipe holds would never end."""
+    end = time.monotonic() + STOP_GRACE
+    pipe = proc.stdout.fileno() if proc.stdout and not proc.stdout.closed else None
+    while _live(proc):
+        if time.monotonic() >= end:
+            return False
+        if pipe is None:
+            time.sleep(0.02)
+        elif select.select([pipe], [], [], 0.02)[0]:
+            if not os.read(pipe, 1 << 20):     # the descriptor, not proc.stdout: the stop may have interrupted a read of that
+                pipe = None
+    return True
+
+def _stop_command(proc, signum):
+    """Pass the stop on, give the command STOP_GRACE to clean up, then SIGKILL what is left. A command in mutate's group is
+    first given that long on its own: a signal to the group has reached it already, and a second one would cut its cleanup."""
+    if proc.own_group and proc.returncode is not None:     # waited for: its group can no longer be signalled (_kill_group)
+        return
+    if proc.own_group or not _gone(proc):
+        _signal_command(proc, signum)
+        _gone(proc)
+    for _ in range(10):     # again for what was forked while the last round was going out
+        _signal_command(proc, signal.SIGKILL)
+        if not _live(proc):
+            break
+        time.sleep(0.01)
+
+def _end(proc):
+    if proc.returncode is None:     # not after a normal end: left by an exception, the whole command goes
+        _stop_command(proc, signal.SIGTERM)
+    _commands.remove(proc)
+    _reap_orphans()
+    _leave_reaper()
+
+def _on_signal(signum, _frame=None):
+    """Stop: tell the workers, put the file back, end the running command, exit 130. Only the first signal does it. A group Ctrl-C reaches a
     worker twice (the tty, and the SIGTERM its parent forwards), a second Ctrl-C a third time, and a SystemExit raised
     again inside the cleanup `finally` aborted `git worktree remove` and left the copy registered."""
+    if _holding[0]:
+        _held[0] = signum
+        return
     if _stopping[0]:
         return
     _stopping[0] = True
@@ -346,9 +548,11 @@ def _on_signal(*_):
             pass
     if _restore_now[0]:
         try:
-            _restore_now[0]()
+            _restore_now[0](keep=True)   # at once: a SIGKILL while the command is given its grace finds the file restored
         except NoRestore:
             pass   # the finally in apply_and_run retries it, and reports it (exit 3) if it fails again
+    for proc in _commands:     # apply_and_run restores again after this: the command's cleanup may write the file
+        _stop_command(proc, signum)
     sys.exit(130)
 
 def _baseline(cmd, name=""):
@@ -438,13 +642,49 @@ def apply_and_run(path, old, new, all_, cmd, place=None, line=None):
         raise
 
     was_link, where = place or _place(path)
+    mutated = _changed(original, old_b, new_b, at)
+    stopped = []     # set once a stop arrived with CMD running: from then on a change that is not ours is saved before the restore
+    copies = []      # the files those changes were saved to
 
-    def restore():
-        """Write the original back and check it. Verified: delete the saved copy. Not: keep it and say where it is.
-        A FILE (or its directory) that became a link while CMD ran is not written at all: the write would land wherever CMD pointed it."""
+    def saved():
+        """Where the saved files are, for a message about a restore that failed."""
+        return f"the original is saved at {backup.name}" + (f" and the changed copy at {', '.join(copies)}" if copies else "")
+
+    def save_change():
+        """Copy a FILE the stopped command rewrote beside the saved original, mode 0600 like it. Unsaved, FILE is not written."""
+        refused = f"mutate: FAILED TO RESTORE {path} (it was changed by the stopped command, and "
+        try:
+            with open(path, "rb") as fh:
+                now = fh.read()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise NoRestore(f"{refused}could not be read ({e.strerror})); {saved()}")
+        if now in (original, mutated, b""):     # our own text, or emptied: no edit to keep
+            return
+        copy = None
+        try:
+            fd, copy = tempfile.mkstemp(prefix=os.path.basename(backup.name) + ".", suffix=".rewritten", dir=os.path.dirname(backup.name))
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(now)
+        except OSError as e:
+            if copy:
+                with contextlib.suppress(OSError):   # the NoRestore below must get out
+                    os.unlink(copy)
+            raise NoRestore(f"{refused}that copy could not be saved: {e.strerror}); {saved()}")
+        copies.append(copy)
+
+    def restore(keep=False):
+        """Write the original back and check it. Verified: delete the saved copy, unless a change was saved too. Not: keep it and
+        say where it is. A FILE (or its directory) that became a link while CMD ran is not written at all: the write would land
+        wherever CMD pointed it."""
         if _place(path) != (was_link, where):
             raise NoRestore(f"mutate: FAILED TO RESTORE {path} (it or its directory became a link while CMD ran; nothing was written through it); "
-                            f"the original is saved at {backup.name}")
+                            f"{saved()}")
+        if keep and _commands and not stopped:     # CMD is running, so the change is fully written; a stop during that write is not this
+            stopped.append(True)
+        if stopped:
+            save_change()
         err = ""
         try:
             with open(path, "wb") as fh:
@@ -457,7 +697,13 @@ def apply_and_run(path, old, new, all_, cmd, place=None, line=None):
         except OSError:
             restored = False
         if not restored:
-            raise NoRestore(f"mutate: FAILED TO RESTORE {path}{err}; the original is saved at {backup.name}")
+            raise NoRestore(f"mutate: FAILED TO RESTORE {path}{err}; {saved()}")
+        if keep:
+            return
+        if copies:
+            sys.stderr.write(f"mutate: {path} was changed by the stopped command; the original is put back. The changed copy is "
+                             f"saved at {', '.join(copies)} and the original at {backup.name}\n")
+            return
         try:
             os.unlink(backup.name)
         except OSError:   # already gone (a signal handler restored first), or TMPDIR is read-only: the file is restored either way
@@ -468,7 +714,7 @@ def apply_and_run(path, old, new, all_, cmd, place=None, line=None):
         try:
             try:
                 with open(path, "wb") as fh:
-                    fh.write(_changed(original, old_b, new_b, at))
+                    fh.write(mutated)
             except OSError as e:
                 write_error = e
             if not write_error:
@@ -833,6 +1079,28 @@ def _tokens(cmd):
         vars_.append((name, val))
     return vars_, toks, sh
 
+# `cd DIR && ` in front of an sh -c string (DIR with nothing the shell would expand, and not an option or `-`)
+_CD = re.compile(r"""[ \t]*cd[ \t]+(?:--[ \t]+|(?!-))(?P<dir>(?:'[^'\n]*'|"[^"$`\\\n]*"|[\w./+@%:,=-])+)[ \t]*&&[ \t]*""")
+_LIFTED_CMD = 'cd -- "$0" && exec "$@"'     # mutate-job's LIFTED_CMD: sh -c it SUB CMD... runs a batch's shared CMD in the subfolder
+
+def _below_cd(cmd):
+    """(folder, inner, wrap) for a CMD that first changes folder, `cd DIR && ...` in an sh -c string or mutate-job's lifted form, however
+    many times: inner is what then runs in folder, and wrap(narrowed inner) is CMD with it. Any other CMD is ("", cmd, unchanged)."""
+    if len(cmd) > 4 and cmd[:3] == ["sh", "-c", _LIFTED_CMD]:
+        head, rest = cmd[:4], cmd[4:]
+        here, join = head[3], lambda c: [*head, *c]
+    else:
+        got = _CD.match(cmd[2]) if len(cmd) == 3 and cmd[:2] == ["sh", "-c"] else None
+        here = "".join(shlex.split(got["dir"])) if got else "-"
+        if here == "-":
+            return "", cmd, lambda c: c
+        rest = ["sh", "-c", cmd[2][got.end():]]
+        join = lambda c: ["sh", "-c", got[0] + c[2]]
+    deeper, inner, wrap = _below_cd(rest)
+    # the shell's cd takes `..` off the path as written, before any symlink in it is followed
+    folder = os.path.join(here, deeper)
+    return folder and os.path.normpath(folder), inner, lambda c: join(wrap(c))
+
 def _cmd_shape(cmd):
     """(vars, python, names, sh, mod, opts) when CMD (an argv list or ["sh", "-c", S]) is exactly
     `[VAR=val...] python[3[.N]] -m unittest NAME...` (at least one NAME, options from _UNITTEST_FLAGS, no `discover`) or
@@ -867,7 +1135,7 @@ def _rebuild(shape, names):
         return argv
     return ["sh", "-c", " ".join([f"{k}={shlex.quote(v)}" for k, v in vars_] + [shlex.join(argv)])]
 
-def _coverage_map(shape, cmd):
+def _coverage_map(shape, cmd, folder=""):
     """{tag: {real path: set(lines)}} from one traced run of SHAPE's NAMEs; None (after one stderr note) when the run failed, timed
     out, or its Python has no sys.monitoring: the entries then run the whole CMD."""
     vars_, py, names, _, mod, opts = shape
@@ -877,16 +1145,18 @@ def _coverage_map(shape, cmd):
     env.update(dict(vars_))
     env["MUTATE_COV_EACH"] = "1" if _per_test[0] else "0"
     env["PYTHONPATH"] = site + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if folder:
+        env["PWD"] = os.path.abspath(folder)      # as the shell's cd would leave it
     limit = 4 * _timeout[0] if _timeout[0] is not None else None
     why = None
     try:
-        proc = subprocess.Popen([py, run, out, *(opts if mod == "pytest" else ()), *names], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                                start_new_session=True, env=env, stdin=subprocess.DEVNULL)
+        proc = _start([py, run, out, *(opts if mod == "pytest" else ()), *names], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                      env=env, stdin=subprocess.DEVNULL, cwd=folder or None)
     except OSError as e:
         why = e.strerror
     else:
         try:
-            text, _ = proc.communicate(timeout=limit)
+            text, _ = _communicate(proc, limit)
             if proc.returncode:
                 why = f"exit {proc.returncode}: " + (text.strip().splitlines() or [""])[-1][:200]
         except subprocess.TimeoutExpired:
@@ -896,6 +1166,8 @@ def _coverage_map(shape, cmd):
                 pass
             proc.communicate()
             why = f"killed after {limit:g}s"
+        finally:
+            _end(proc)
     cov = {}
     if why is None:
         try:
@@ -948,7 +1220,7 @@ def _span(data, old_b, all_, line=None):
         at = data.find(old_b, at + len(old_b))
     return lines
 
-def _pytest_pick(args, tags):
+def _pytest_pick(args, tags, folder=""):
     """The pytest arguments that ran a line. A tag is a test file's real path, or `path::rest` for one test of it (rest is the part of
     its node id after the file). Each test that ran the line is run alone, as `file::rest`, when the whole list fits _MAX_IDS and
     _MAX_CHARS; else (and for a tag that is a bare file) the argument that holds it runs as written: a file or node id stays as written,
@@ -958,7 +1230,7 @@ def _pytest_pick(args, tags):
     each, whole = [], []
     for a in args:
         base, _, want = a.partition("::")
-        real = os.path.realpath(base)
+        real = os.path.realpath(os.path.join(folder, base))     # an argument is named from where CMD runs
         if os.path.isdir(real):
             for t, f, rest in (split if _per_test[0] else sorted(split)):
                 if f.startswith(real + os.sep):
@@ -992,7 +1264,7 @@ def _unittest_pick(names, tags):
     return each
 
 
-def _select(m, data, shape, cov):
+def _select(m, data, shape, cov, folder=""):
     """Which of SHAPE's NAMEs entry M runs: None for the whole CMD (no executable line in OLD's span, a file the map never saw, or a
     span line run outside any test), [] for NO-COVERAGE (an executable span line no test ran; the line is m's first such), or the
     NAMEs whose module ran a span line, in the CMD's own order."""
@@ -1007,7 +1279,7 @@ def _select(m, data, shape, cov):
     tags = [t for t, files in cov.items() if t != "*" and any(ln in files.get(real, ()) for ln in span)]     # in run order
     if not tags:
         return [], span[0]
-    names = (_pytest_pick if shape[4] == "pytest" else _unittest_pick)(shape[2], tags)
+    names = _pytest_pick(shape[2], tags, folder) if shape[4] == "pytest" else _unittest_pick(shape[2], tags)
     return (names or None), None
 
 # ── jest and vitest ──────────────────────────────────────────
@@ -1068,11 +1340,13 @@ def _js_rebuild(shape, names):
         return argv
     return ["sh", "-c", " ".join([f"{k}={shlex.quote(v)}" for k, v in shape[0]] + [shlex.join(argv)])]
 
-def _js_coverage_map(shape, cmd):
+def _js_coverage_map(shape, cmd, folder=""):
     """{"exec": {real path: lines with a statement}, "hit": {real path: {test file: lines it ran}}} from one coverage run per test file
     of SHAPE; None (after one stderr note) when a run failed, timed out or wrote no coverage-final.json: the entries then run the whole CMD."""
     vars_, _, names, _, runner, _ = shape
     env = _env()
+    if folder:
+        env["PWD"] = os.path.abspath(folder)      # as the shell's cd would leave it
     env.update(dict(vars_))
     limit = 4 * _timeout[0] if _timeout[0] is not None else None
     cov = {"exec": {}, "hit": {}}
@@ -1084,13 +1358,13 @@ def _js_coverage_map(shape, cmd):
             extra = ["--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json", f"--coverage.reportsDirectory={out}"]
         why = None
         try:
-            proc = subprocess.Popen(_js_argv(shape, extra, [name]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                                    start_new_session=True, env=env, stdin=subprocess.DEVNULL)
+            proc = _start(_js_argv(shape, extra, [name]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                          env=env, stdin=subprocess.DEVNULL, cwd=folder or None)
         except OSError as e:
             why = e.strerror
         else:
             try:
-                text, _ = proc.communicate(timeout=limit)
+                text, _ = _communicate(proc, limit)
                 if proc.returncode:
                     why = f"exit {proc.returncode} on {name}: " + (text.strip().splitlines() or [""])[-1][:200]
             except subprocess.TimeoutExpired:
@@ -1100,6 +1374,8 @@ def _js_coverage_map(shape, cmd):
                     pass
                 proc.communicate()
                 why = f"{name} killed after {limit:g}s"
+            finally:
+                _end(proc)
         if why is None:
             try:
                 with open(os.path.join(out, "coverage-final.json")) as fh:
@@ -1127,7 +1403,7 @@ def _js_coverage_map(shape, cmd):
             return None
     return cov
 
-def _js_select(m, data, shape, cov):
+def _js_select(m, data, shape, cov, folder=""):
     """As _select, for a jest or vitest shape: None (whole CMD) when OLD's span has no statement line or the file was never reported,
     [] (NO-COVERAGE; the line is m's first such) when no test file ran a statement line of the span, else the test files that did."""
     real = os.path.realpath(m.file)
@@ -1329,13 +1605,14 @@ def batch(spec, cmd, remap=None):
                 sources[id(m)] = fh.read()
         except (OSError, ValueError):
             continue          # apply_and_run says why it cannot be mutated
-        shape = None if _no_cov[0] else (_cmd_shape(c) or _js_shape(c))
+        folder, inner, _ = _below_cd(list(c))
+        shape = None if _no_cov[0] else (_cmd_shape(inner) or _js_shape(inner))
         if shape is None or tuple(c) in maps or not _fits(shape, m.file, sources[id(m)]):
             continue
         own = [e.timeout for e, ec in zip(items, cmds) if ec == c and e.timeout is not None]
         _timeout[0] = min(own) if own else batch_limit
         try:
-            maps[tuple(c)] = (shape, (_js_coverage_map if _is_jsshape(shape) else _coverage_map)(shape, c))
+            maps[tuple(c)] = (shape, (_js_coverage_map if _is_jsshape(shape) else _coverage_map)(shape, c, folder))
         finally:
             _timeout[0] = batch_limit
     caught = survived = not_run = unresolved = 0
@@ -1349,14 +1626,15 @@ def batch(spec, cmd, remap=None):
         what = f"{m.tag()[1:]}{m.where()}: {m.old!r} -> {m.new!r}"
         shape, cov = maps.get(tuple(c), (None, None))
         if cov is not None and id(m) in sources and _fits(shape, m.file, sources[id(m)]):
-            names, line = (_js_select if _is_jsshape(shape) else _select)(m, sources[id(m)], shape, cov)
+            folder, _, wrap = _below_cd(list(c))
+            names, line = (_js_select if _is_jsshape(shape) else _select)(m, sources[id(m)], shape, cov, folder)
             if names == []:
                 survived += 1
                 verdicts.append(("NO-COVERAGE", "no test module executed the changed line"))
                 print(f"{label} NO-COVERAGE {what} (no test module executed line {line}; not run)")
                 continue
             if names:
-                c = (_js_rebuild if _is_jsshape(shape) else _rebuild)(shape, names)
+                c = wrap((_js_rebuild if _is_jsshape(shape) else _rebuild)(shape, names))
         key = cache.key(m, sources[id(m)], c) if cache and id(m) in sources else None
         alone = m.timeout if m.timeout is not None else told.get("limit")      # what the serial re-check gives this entry
         baseline = baselines.get(tuple(cmds[i - 1]))      # of the entry's own command as given, before the coverage map narrows it
@@ -1422,14 +1700,18 @@ def batch(spec, cmd, remap=None):
     write_report(items, verdicts)
     return 2 if not_run or unresolved else 1 if survived else 0
 
-def _git(args, cwd=None, env=None):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, env=env)
+def _git(args, cwd=None, env=None, apart=False):
+    """apart: in a session of its own, which a signal to mutate's process group does not reach."""
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, env=env, start_new_session=apart)
 
-def _gitlock(top):
+def _gitlock(top, apart=False):
     """An exclusive lock for creating and removing the throwaway copies of this repo. Parallel --isolate
     runs raced on the shared .git/worktrees: a name taken twice, and one run's `worktree prune` removing
     the copy another was still making ("failed to read .../commondir"). Use as `with`."""
-    common = os.fsdecode(_git(["rev-parse", "--git-common-dir"], cwd=top).stdout.strip())
+    found = _git(["rev-parse", "--git-common-dir"], cwd=top, apart=apart)
+    common = os.fsdecode(found.stdout.strip())
+    if found.returncode or not common:      # an empty name would put a lock that locks nothing in the checkout
+        raise RuntimeError(f"git rev-parse --git-common-dir failed in {top} (exit {found.returncode})")
     fh = open(os.path.join(os.path.realpath(os.path.join(top, common)), "mutate-isolate.lock"), "w")
     fcntl.flock(fh, fcntl.LOCK_EX)
     return fh
@@ -1569,7 +1851,8 @@ def throwaway_copy(top, rev, ignored_too=True):
     copy = os.path.join(tmp, "tree")
     links = []
     try:
-        with _gitlock(top):
+        with _gitlock(top), _stop_held():     # a stop raised in here kills git and leaves the copy registered, and locked
+            # not apart: a signal to the group reaches git too, which then ends early and removes what it made
             add = _git(["worktree", "add", "-q", "--detach", copy, rev], cwd=top)
         if add.returncode:
             yield None, os.fsdecode(add.stderr).strip()[:200]
@@ -1602,15 +1885,18 @@ def throwaway_copy(top, rev, ignored_too=True):
             links.append(dst)
         yield copy, None
     finally:
-        for l in links:          # unlink the links first, so removing the copy can never reach into the real tree
-            try:
-                os.unlink(l)
-            except OSError:
-                pass
-        with _gitlock(top):
-            _git(["worktree", "remove", "--force", copy], cwd=top)
-            _git(["worktree", "prune"], cwd=top)
-        shutil.rmtree(tmp, True)
+        with _stop_held():       # a stop raised in here kills git half way and leaves the copy registered
+            for l in links:          # unlink the links first, so removing the copy can never reach into the real tree
+                try:
+                    os.unlink(l)
+                except OSError:
+                    pass
+            # apart: a signal to the group (the job cap, a Ctrl-C) must not end these half way
+            with _gitlock(top, apart=True):
+                _git(["worktree", "remove", "--force", "--force", copy], cwd=top, apart=True)
+                # (twice: also one still locked, by a `worktree add` that was killed)
+                shutil.rmtree(tmp, True)      # before the prune, which only drops a copy whose folder has gone
+                _git(["worktree", "prune"], cwd=top, apart=True)
 
 RULES = {   # verdict -> (SARIF rule id, level, what the rule says); CAUGHT is not reported
     "SURVIVED": ("bugbait/survived", "warning", "The tests passed with this change in: nothing checks this behaviour."),
@@ -1785,8 +2071,9 @@ def _worker(k, slice_file, cmd, workdir, rev, token, told, limit, number=None):
     env = {**os.environ, "MUTBOX_WORKER": str(k if number is None else number), "TMPDIR": os.path.join(wd, "tmp"), "MUTATE_ISOLATE_REV": rev,
            "MUTATE_SHARD_ROLE": ("shard" if number is None else "recheck") + ":" + token, "MUTATE_SHARD_TIMEOUTS": json.dumps(told)}
     outf, errf = tempfile.TemporaryFile("w+"), tempfile.TemporaryFile("w+")     # no name: its last line (see _verdicts) is not CMD's to find
-    proc = subprocess.Popen(argv, cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env)
-    _children.append(proc)
+    with _stop_held():
+        proc = subprocess.Popen(argv, cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env)
+        _children.append(proc)
     return proc, outf, errf
 
 def _finish(worker):
@@ -1841,12 +2128,14 @@ def _start_slot(host, batch, cmd, copy, top, workdir, k, limit):
     modules = os.path.join(top, "node_modules")
     if os.path.isdir(modules):
         argv += ["--node-modules", modules]      # a real folder: _recheck gives a linked one no slot
+    argv += ["--nested-from", top]      # web/node_modules and the like: the copy holds nothing git ignores
     argv += [spec] + (["--", *cmd] if cmd else [])
     env = {k: v for k, v in os.environ.items() if k not in ("MUTBOX_TRANSPORT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
     env.update(MUTBOX_HOSTS=host, MUTBOX_JOB_TOKEN=token)
     outf, errf = tempfile.TemporaryFile("w+", errors="replace"), tempfile.TemporaryFile("w+", errors="replace")     # a box's bytes
-    proc = _Slot(argv, cwd=copy, stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env, start_new_session=True)
-    _children.append(proc)
+    with _stop_held():
+        proc = _Slot(argv, cwd=copy, stdin=subprocess.DEVNULL, stdout=outf, stderr=errf, env=env, start_new_session=True)
+        _children.append(proc)
     return proc, outf, errf, token
 
 def _slot_deadline(batch, limit, started, local_end):
@@ -2146,7 +2435,9 @@ def sharded_batch(spec, cmd, n, cores=None, recheck_timeout=None):
         return 2 if counts["NOT-RUN"] or counts["FLAKY"] or counts["UNRESOLVED"] else 1 if survived else 0
     finally:
         for c in _children:
-            if isinstance(c, _Slot) and c.poll() is None:      # a remote slot still going when the run ends
+            # A remote slot still going when the run ends, or a worker left by a crash here: told to stop, it ends its own command.
+            # A stop has already told the workers.
+            if c.poll() is None and (isinstance(c, _Slot) or not _stopping[0]):
                 c.terminate()
             try:
                 c.wait(timeout=30)

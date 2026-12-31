@@ -10,6 +10,12 @@ whose file is outside DIR) is rejected and reported, never passed on. The surviv
 checked AGAIN, and only then moved to --out: the model's list reaches `mutate` only as a file `mutate --check` has
 passed. With --cmd the check also judges the batch with --limits (<= 18 entries, one per line, no full-suite command).
 
+On the lines the diff added to a TypeScript source (.ts .tsx .mts .cts, not a test or a .d.ts), four fixed operators
+also draft entries by rule, with no model: ?. to ., ?? to ||, a dropped await, a removed narrowing check. They share
+--max N with the model: half of N (rounded down) is theirs first, the model is asked for the rest, and a slot the model
+does not fill goes back to them. With no model set, or a model that fails, the operators alone are written. See
+docs/typescript-operators.md.
+
 The diff, up to 60000 characters of it, is sent to the model you name. Nothing else leaves this machine.
 
 Which model (first match wins):
@@ -23,7 +29,9 @@ http to any host that is not a loopback address (localhost, 127.0.0.0/8, ::1). N
 never goes to one. A redirect is not followed. A command and `mutate` run without the key in their environment. --timeout is the whole wait for a command and, for a server, the wait for each read. The command route splits COMMAND the
 way a shell would (no pipes or redirects) and gives it no stdin but the prompt.
 
-stdout: one JSON line {"asked", "valid", "rejected": [{"index", "reason"}], "out"}.
+stdout: one JSON line {"asked", "valid", "rejected": [{"index", "reason"}], "out"}, and "fixed" (how many entries the
+operators wrote) when they had any; "asked", "valid" and "rejected" are the model's. "model_error" says why a model
+that was set gave nothing when the operators were written all the same.
 
 Outcome log (off unless --log PATH or $BUGBAIT_PROPOSER_LOG names a file): each run appends one counts-only row per
 mutant the model proposed: who proposed it (model:NAME, or cmd:PROGRAM with no arguments), the prompt version, and its
@@ -57,6 +65,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))   # a checkout: the repo root, for bugbait/
+from bugbait import limits, tsops  # noqa: E402
+
+MAX_FIXED = 40           # operator candidates that are checked
 MAX_DIFF = 60000
 MAX_REPLY = 2000000      # characters of a reply that are read
 MAX_TRIES = 500          # places in a reply where a list is tried
@@ -103,7 +115,9 @@ PROMPT_VERSION = prompt_version(PROMPT)     # the template, before any feedback 
 
 def die(msg, code=2):
     print("mutation-propose: " + msg, file=sys.stderr)
-    sys.exit(code)
+    stop = SystemExit(code)
+    stop.why = msg
+    raise stop
 
 
 def warn(msg):
@@ -442,6 +456,43 @@ def dump(path, entries):
         fh.write("\n")
 
 
+def checked_fixed(mutate, tmp, repo, diff):
+    """The operator entries for DIFF that `mutate --check` accepts. Checked without --limits: that is share()'s job."""
+    entries = tsops.mutants(repo, diff)[:MAX_FIXED]
+    if not entries:
+        return []
+    path = os.path.join(tmp, "fixed.json")
+    dump(path, entries)
+    verdicts = run_check(mutate, path, repo, None)[1]
+    return [e for j, e in enumerate(entries, 1) if verdicts.get(j, ("BAD",))[0] == "OK"]
+
+
+def share(repo, pools, one_per_line):
+    """The entries of POOLS, [(entries, stop taking at this many)] in turn, without a second copy of a mutant and, with
+    ONE_PER_LINE (what --limits asks), without a second entry on a line."""
+    out, made, lines = [], set(), set()
+    for entries, stop in pools:
+        for e in entries:
+            if len(out) >= stop:
+                break
+            path = os.path.realpath(os.path.join(repo, e["file"]))
+            with open(path, "rb") as fh:
+                data = fh.read()
+            old = e["old"].encode()
+            line = e.get("line") or data.count(b"\n", 0, data.find(old)) + 1
+            at = 0
+            for _ in range(line - 1):
+                at = data.find(b"\n", at) + 1
+            at = data.find(old, at)
+            what = (path, data[:at] + e["new"].encode("utf-8", "replace") + data[at + len(old):])
+            if what in made or one_per_line and (path, line) in lines:
+                continue
+            made.add(what)
+            lines.add((path, line))
+            out.append(e)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".")
@@ -489,18 +540,34 @@ def main():
     if not diff.strip():
         die("the diff is empty")
     with tempfile.TemporaryDirectory(prefix="mutation-propose-") as tmp:
-        prompt = PROMPT % args.max
         cmd_, model_, _ = chosen_model(args)
         proposer = proposer_name(cmd_, model_)
-        if log:
-            fb = feedback_text(load_counts(log), proposer, PROMPT_VERSION)
-            if fb:
-                prompt = prompt[:-len("DIFF:\n")] + fb + "\n\nDIFF:\n"
-        reply = ask_model(prompt + diff[:MAX_DIFF], args)
-        asked = parse_reply(reply)
-        if asked is None:
-            die("the model's reply holds no JSON list")
-        asked = asked[:args.max]
+        cap = min(args.max, limits.LIMIT_ENTRIES) if args.cmd else args.max
+        fixed = checked_fixed(mutate, tmp, repo, diff)
+        room = args.max
+        if fixed:
+            room = cap - len(share(repo, [(fixed, cap // 2)], args.cmd))
+        asked, model_error = [], None
+        if fixed and not (cmd_ or model_):
+            warn("no model is set: only the fixed operators were drafted")
+            if args.url or os.environ.get("BUGBAIT_MODEL_URL"):       # a server was named, its model was not
+                model_error = "no model is set"
+        else:
+            prompt = PROMPT % room
+            if log:
+                fb = feedback_text(load_counts(log), proposer, PROMPT_VERSION)
+                if fb:
+                    prompt = prompt[:-len("DIFF:\n")] + fb + "\n\nDIFF:\n"
+            try:
+                asked = parse_reply(ask_model(prompt + diff[:MAX_DIFF], args))
+                if asked is None:
+                    die("the model's reply holds no JSON list")
+            except SystemExit as e:      # die() has said why
+                if not fixed:
+                    raise
+                warn("only the fixed operators were drafted")
+                asked, model_error = [], e.why
+        asked = asked[:room]
         rejected, keep = [], []  # keep: (original 1-based index, entry)
         nonce = os.urandom(16)       # not stored: a logged id cannot be guessed back into source
         mids, classes = {}, {}       # by original index
@@ -531,6 +598,15 @@ def main():
         else:
             keep = []
         rejected.sort(key=lambda r: r["index"])
+        if fixed:        # theirs first up to half, then the model's, then theirs again in what is left
+            drafts = [(i, e) for i, e in enumerate(asked, 1) if classes.get(i) == "ok"]
+            drafts = list(zip((i for i, _ in drafts), keep))
+            keep = share(repo, [(fixed, cap // 2), ([e for _, e in drafts], cap), (fixed, cap)], args.cmd)
+            for i, e in drafts:
+                if not any(e is x for x in keep):       # not written, so it must not be logged as ok
+                    rejected.append({"index": i, "reason": "an operator entry has its line or makes the same mutant"})
+                    del classes[i]
+            rejected.sort(key=lambda r: r["index"])
         written = False
         if keep:
             # Write beside --out, check that very file, and only then move it into place.
@@ -562,8 +638,14 @@ def main():
                                "mid": mids[i], "outcome": classes[i]} for i in sorted(mids) if i in classes])
         for r in rejected:
             print("mutation-propose: REJECTED entry %d: %s" % (r["index"], r["reason"]), file=sys.stderr)
-        print(json.dumps({"asked": len(asked), "valid": len(keep) if written else 0, "rejected": rejected,
-                          "out": args.out if written else None}))
+        by_rule = sum("line" in e for e in keep) if written else 0      # clean() leaves a model's entry no line
+        summary = {"asked": len(asked), "valid": len(keep) - by_rule if written else 0, "rejected": rejected,
+                   "out": args.out if written else None}
+        if fixed:
+            summary["fixed"] = by_rule
+        if model_error:
+            summary["model_error"] = model_error[:200]
+        print(json.dumps(summary))
         if not written:
             print("mutation-propose: no entry passed mutate --check; nothing written", file=sys.stderr)
         sys.exit(0 if written else 1)

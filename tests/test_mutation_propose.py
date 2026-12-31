@@ -1086,5 +1086,321 @@ class Outcomes(Base):
         self.assertIn("cannot write the outcome log", r.stderr)
 
 
+TS = """export function pick(user?: User, raw?: unknown) {
+  const name = user?.name;
+  const label = name ?? "nobody";
+  const saved = await store.save(label);
+  if (typeof raw === "string") return raw;
+  return saved;
+}
+"""
+# the four operator mutants, each on its own changed line: (line, label, the line afterwards)
+MUTANTS = [(2, "?. to .", "  const name = user.name;"),
+           (3, "?? to ||", '  const label = name || "nobody";'),
+           (4, "drop await", "  const saved = store.save(label);"),
+           (5, "remove narrowing check", "  if (true) return raw;")]
+
+
+def whole_file_diff(path, text):
+    lines = text.splitlines()
+    return "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n" % (path, len(lines)) + "".join("+%s\n" % x for x in lines)
+
+
+class Operators(Base):
+    CMD = ("--cmd", "npx vitest run src/m.test.ts")
+
+    def ts(self, text=TS, path="src/m.ts"):
+        os.makedirs(os.path.dirname(os.path.join(self.repo, path)), exist_ok=True)
+        with open(os.path.join(self.repo, path), "w") as fh:
+            fh.write(text)
+        with open(self.diff, "w") as fh:
+            fh.write(whole_file_diff(path, text))
+
+    def after(self, text=TS):
+        """[(line, label, that line as the entry leaves it)] for the written batch."""
+        out = []
+        for e in self.batch():
+            line = text.splitlines()[e["line"] - 1]
+            self.assertIn(e["old"], line)
+            out.append((e["line"], e.get("label"), line.replace(e["old"], e["new"])))
+        return sorted(out)
+
+    def no_model(self, *extra):
+        return self.run_it(*extra, ask=False)
+
+    def test_each_of_the_four_operators_is_drafted_with_no_model_call(self):
+        self.ts()
+        self.reply("never read")
+        r = self.no_model(*self.CMD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.after(), MUTANTS)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "args")))
+        self.assertEqual(self.summary(r)["fixed"], 4)
+        chk = subprocess.run([os.path.join(ROOT, "bin", "mutate"), "--check", self.out, "--limits", "--", self.CMD[1]],
+                             cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stdout)
+
+    def test_operators_touch_added_lines_only(self):
+        self.ts()
+        with open(self.diff, "w") as fh:
+            fh.write("--- a/src/m.ts\n+++ b/src/m.ts\n@@ -3,0 +3,1 @@\n+%s\n" % TS.splitlines()[2])
+        r = self.no_model()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.after(), [MUTANTS[1]])
+
+    def test_strings_comments_and_template_text_are_left_alone(self):
+        text = ('const a = "x?.y ?? await z";\n// a?.b ?? c\n/* await d\n   e?.f */\nconst b = `g ?? h ${i?.j}`;\n'
+                "const c = /k??l/;\n")
+        self.ts(text)
+        r = self.no_model()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.after(text), [(5, "?. to .", "const b = `g ?? h ${i.j}`;")])
+
+    def test_the_shapes_of_each_operator(self):
+        text = ("f?.(1);\ng?.[0];\nconst t = a ?.5 : 1;\nx ??= 1;\nfor await (const v of s) {}\nawait(p);\n"
+                "if (!user) return;\nif (u == null) return;\nif (v !== undefined && go) return;\n"
+                "if (!(e instanceof Error)) return;\nconst k = 'a' in o;\nif (Array.isArray(q) || r) return;\n"
+                'if (typeof s !== "number") return;\nconst n = a + b != null;\nconst m = y ?? z ?? w;\n')
+        self.ts(text)
+        r = self.no_model("--max", "30")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([(line, new) for line, _, new in self.after(text)],
+                         [(1, "f(1);"), (2, "g[0];"), (6, "(p);"), (7, "if (false) return;"),
+                          (8, "if (false) return;"), (9, "if (true && go) return;"), (10, "if (!(true)) return;"),
+                          (11, "const k = true;"), (12, "if (true || r) return;"), (13, "if (false) return;"),
+                          (15, "const m = y || z || w;")])
+
+    def test_a_text_repeated_on_its_line_is_still_named_once(self):
+        self.ts("go(a?.b, a?.b);\n")
+        r = self.no_model()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(x for _, _, x in self.after("go(a?.b, a?.b);\n")), ["go(a.b, a?.b);", "go(a?.b, a.b);"])
+
+    def test_tests_and_declarations_get_no_operator(self):
+        for path in ("src/m.test.ts", "src/m.d.ts", "src/m.js"):
+            self.ts(path=path)
+            r = self.no_model()
+            self.assertEqual(r.returncode, 2, path)
+            self.assertIn("no model is set", r.stderr)
+
+    def models(self, n):
+        """N entries the model could draft, each on a line of its own that no operator uses."""
+        return [{"file": "src/m.ts", "old": "const v%d = %d;" % (i, i), "new": "const v%d = 0;" % i} for i in range(1, n + 1)]
+
+    def shared(self, operator_lines, model_lines):
+        text = "".join("o%d?.x();\n" % i for i in range(operator_lines))
+        text += "".join("const v%d = %d;\n" % (i, i) for i in range(1, model_lines + 1))
+        self.ts(text)
+        return text
+
+    def split(self):
+        b = self.batch()
+        return sum("line" in e for e in b), sum("line" not in e for e in b)
+
+    def test_the_cap_of_8_is_shared_half_each(self):
+        self.shared(10, 10)
+        self.reply(self.models(10))
+        r = self.run_it("--max", "8", *self.CMD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.split(), (4, 4))
+        self.assertIn("At most 4 items", self.read("prompt"))
+        s = self.summary(r)
+        self.assertEqual((s["fixed"], s["valid"]), (4, 4))
+
+    def test_slots_the_operators_cannot_fill_go_to_the_model(self):
+        self.shared(1, 10)
+        self.reply(self.models(10))
+        r = self.run_it("--max", "8", *self.CMD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.split(), (1, 7))
+
+    def test_slots_the_model_does_not_fill_go_to_the_operators(self):
+        self.shared(10, 1)
+        self.reply(self.models(1) + [{"file": "src/m.ts", "old": "nowhere", "new": "x"}])
+        r = self.run_it("--max", "8", *self.CMD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.split(), (7, 1))
+
+    def test_a_model_draft_on_an_operators_line_is_left_out(self):
+        self.ts()
+        self.reply([{"file": "src/m.ts", "old": "user?.name", "new": "user"},
+                    {"file": "src/m.ts", "old": "return saved;", "new": "return null;"}])
+        r = self.run_it("--max", "8", *self.CMD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([e["old"] for e in self.batch() if "line" not in e], ["return saved;"])
+        self.assertEqual(self.split(), (4, 1))
+
+    def test_a_model_draft_that_is_an_operator_mutant_is_not_written_twice(self):
+        self.ts()
+        self.reply([{"file": "src/m.ts", "old": "user?.name", "new": "user.name"}])
+        r = self.run_it("--max", "8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.split(), (4, 0))
+
+    def test_a_model_that_fails_costs_only_its_own_mutants(self):
+        self.ts()
+        self.reply("I cannot do that.")
+        for fail in (False, True):
+            if fail:
+                with open(os.path.join(self.d, "exit"), "w") as fh:
+                    fh.write("7")
+            r = self.run_it(*self.CMD)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.after(), MUTANTS)
+            self.assertIn("only the fixed operators", r.stderr)
+
+
+    def drafted(self, text, path="src/m.ts", *extra):
+        """[(line, that line as mutated)] for TEXT with no model; [] when there is nothing to draft."""
+        self.ts(text, path)
+        if os.path.exists(self.out):
+            os.unlink(self.out)
+        r = self.no_model("--max", "100", *extra)
+        if r.returncode == 2 and "no model is set" in r.stderr:
+            return []
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [(line, new) for line, _, new in self.after(text)]
+
+    def test_a_model_failure_is_reported_in_the_summary(self):
+        self.ts()
+        self.reply("I cannot do that.")
+        s = self.summary(self.run_it())
+        self.assertIn("no JSON list", s["model_error"])
+        self.assertEqual(s["fixed"], 4)
+        with open(os.path.join(self.d, "exit"), "w") as fh:
+            fh.write("7")
+        self.assertIn("exit 7", self.summary(self.run_it())["model_error"])
+
+    def test_a_server_url_with_no_model_name_is_a_model_error(self):
+        self.ts()
+        s = self.summary(self.run_it(ask=False, env={"BUGBAIT_MODEL_URL": "http://127.0.0.1:9/v1"}))
+        self.assertIn("no model is set", s["model_error"])
+
+    def test_no_model_at_all_is_not_a_model_error(self):
+        self.ts()
+        r = self.no_model()
+        self.assertNotIn("model_error", self.summary(r))
+        self.assertIn("no model is set: only the fixed operators", r.stderr)
+
+    def test_a_regular_expression_is_not_read_as_code(self):
+        for text in ("const f = () => /a??b/;\n", "x = a + /a??b/.source;\n", "x = a - /a??b/.source;\n",
+                     "x = a * /a??b/.source;\n", "x = a < /a??b/.source;\n", "x = a > /a??b/.source;\n",
+                     "switch (s) { case /a??b/.source: }\n", "x = typeof /a??b/;\n"):
+            self.assertEqual(self.drafted(text), [], text)
+        self.assertEqual(self.drafted("const j = <b>{a?.c}</b>;\n", "src/j.tsx"), [(1, "const j = <b>{a.c}</b>;")])
+
+    def test_a_backtick_in_a_regular_expression_does_not_turn_the_file_inside_out(self):
+        text = 'const f = (s) => /`/.test(s);\nconst m = "`";\nconst n = a?.b;\nconst t = `x ?? y`;\n'
+        self.assertEqual(self.drafted(text), [(3, "const n = a.b;")])
+
+    def test_a_file_that_cannot_be_read_is_left_alone(self):
+        for text, path in (("const a = <p>Press ` to open</p>;\nconst s = `x ?? y`;\n", "src/a.tsx"),
+                           ("const a = <p>`</p>;\nconst s = `x ?? y`;\n", "src/b.tsx"),
+                           ("const a = <p>Press ` to open</p>;\nconst s = ` ${q} x ?? y`;\n", "src/c.tsx"),
+                           ("if (x) /`/.test(s);\nconst s = ` x ?? y`;\n", "src/d.ts"),
+                           ("const s = a?.b;\n/* never closed\n", "src/e.ts"),
+                           ("const s = a?.b;\nconst t = `never closed\n", "src/f.ts")):
+            self.assertEqual(self.drafted(text, path), [], text)
+
+    def test_each_refusal_of_the_mask_stands_alone(self):
+        for text, path in (("const s = tag`a`b;\nconst a = c?.d;\n", "src/g.ts"),
+                           ("const a = <p>Run `npm` now</p>;\nconst b = c?.d;\n", "src/h.tsx"),
+                           ("const a = <p>\n  `npm`\n</p>;\nconst b = c?.d;\n", "src/i.tsx"),
+                           ("const a = <br >`x`;\nconst b = c?.d;\n", "src/k.tsx"),
+                           ("const a = b?.c;\nconst s = `${x;\n", "src/l.ts")):
+            self.assertEqual(self.drafted(text, path), [], text)
+
+    def test_a_closing_tag_is_not_read_as_a_regular_expression(self):
+        self.assertEqual(self.drafted("const j = <b>x</b> ?? <i>y</i>;\n", "src/m.tsx"),
+                         [(1, "const j = <b>x</b> || <i>y</i>;")])
+
+    def test_a_line_with_an_unclosed_quote_is_left_alone(self):
+        text = "const a = <p>Don't {x?.y}</p>;\nconst b = z?.w;\n"
+        self.assertEqual(self.drafted(text, "src/a.tsx"), [(2, "const b = z.w;")])
+
+    def test_typeof_undefined_is_mutated_the_other_way(self):
+        text = ('if (typeof w === "undefined") return;\nif (typeof w !== \'undefined\' && go) return;\n'
+                'if (typeof w == "string") return;\n')
+        self.assertEqual(self.drafted(text), [(1, "if (false) return;"), (2, "if (true && go) return;"),
+                                              (3, "if (true) return;")])
+
+    def test_a_check_that_is_not_a_whole_operand_is_left_alone(self):
+        for text in ("f(x != null === y);\n", "const n = a === x != null;\n", "const n = a >= x != null;\n"):
+            self.assertEqual(self.drafted(text), [], text)
+
+    def test_await_using_is_left_alone(self):
+        self.assertEqual(self.drafted("await using r = open();\n"), [])
+
+    def test_an_object_in_a_template_substitution_does_not_end_it(self):
+        self.assertEqual(self.drafted("const s = `${f({ a: 1 }) ?? b} c ?? d`;\n"),
+                         [(1, "const s = `${f({ a: 1 }) || b} c ?? d`;")])
+
+    def test_a_file_reached_through_a_link_out_of_the_repo_gets_no_operator(self):
+        outside = os.path.join(self.tmp.name, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "m.ts"), "w") as fh:
+            fh.write(TS)
+        os.symlink(outside, os.path.join(self.repo, "linked"))
+        with open(self.diff, "w") as fh:
+            fh.write(whole_file_diff("linked/m.ts", TS))
+        r = self.no_model()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_diff_that_does_not_match_the_file_gets_no_operator(self):
+        self.ts()
+        with open(self.diff, "w") as fh:
+            fh.write(whole_file_diff("src/m.ts", TS.replace("user?.name", "user?.nick")))
+        r = self.no_model()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.after(), MUTANTS[1:])
+
+    def test_an_operator_mutate_check_refuses_is_not_written(self):
+        self.ts()
+        mut = self.script("mutate-fake", '#!/bin/sh\ncase "$2" in */fixed.json) echo "1/4 BAD x"; for i in 2 3 4; do '
+                          'echo "$i/4 OK x"; done; exit 2;; esac\nexec "$REAL_MUTATE" "$@"\n')
+        r = self.run_it(ask=False, env={"MUTATION_PROPOSE_MUTATE": mut,
+                                        "REAL_MUTATE": os.path.join(ROOT, "bin", "mutate")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.batch()), 3)
+
+    def test_at_most_40_operator_candidates_are_checked(self):
+        self.assertEqual(len(self.drafted("".join("o%d?.x();\n" % i for i in range(45)))), 40)
+
+    def test_with_cmd_the_batch_stays_within_the_18_of_limits(self):
+        self.shared(25, 0)
+        r = self.no_model("--max", "30", *self.CMD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.batch()), 18)
+
+    def test_the_model_is_read_only_up_to_its_share(self):
+        self.shared(10, 10)
+        self.reply(self.models(10))
+        self.assertEqual(self.summary(self.run_it("--max", "8"))["asked"], 4)
+
+    def test_the_operators_take_turns(self):
+        self.ts("".join("o%d?.x();\n" % i for i in range(10)) + "await go();\n")
+        r = self.no_model("--max", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(e["label"] for e in self.batch()), ["?. to .", "drop await"])
+
+    def test_a_cap_of_1_is_the_models(self):
+        self.shared(3, 1)
+        self.reply(self.models(1))
+        r = self.run_it("--max", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.split(), (0, 1))
+
+    def test_a_draft_left_out_beside_an_operator_is_listed_and_not_logged_ok(self):
+        self.ts()
+        self.reply([{"file": "src/m.ts", "old": "user?.name", "new": "user"},
+                    {"file": "src/m.ts", "old": "return saved;", "new": "return null;"}])
+        log = os.path.join(self.tmp.name, "log.jsonl")
+        r = self.run_it("--max", "8", "--log", log, *self.CMD)
+        self.assertEqual([x["index"] for x in self.summary(r)["rejected"]], [1])
+        with open(log) as fh:
+            self.assertEqual([json.loads(x)["outcome"] for x in fh], ["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
